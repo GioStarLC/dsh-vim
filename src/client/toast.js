@@ -4,6 +4,7 @@
  * It floats above the message box, which the focus module knows how to find.
  */
 import { composerRoot } from './focus.js'
+import { UI_INK } from './theme.js'
 
 
 // ---------------------------------------------------------------------
@@ -190,10 +191,10 @@ var TOAST_UI = {
   maxWidth: '70vw',
   padding: '7px 14px',
   borderRadius: '999px',
-  background: 'rgba(26, 26, 30, 0.96)',
-  color: '#f2f2f4',
-  border: '1px solid rgba(255, 255, 255, 0.16)',
-  boxShadow: '0 10px 28px rgba(0, 0, 0, 0.35)',
+  background: UI_INK.raised,
+  color: UI_INK.ink,
+  border: '1px solid ' + UI_INK.lineStrong,
+  boxShadow: '0 12px 32px rgba(0, 0, 0, 0.32)',
   fontSize: '13px',
   whiteSpace: 'nowrap',
   overflow: 'hidden',

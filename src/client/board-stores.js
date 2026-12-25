@@ -1103,7 +1103,7 @@ function makeBoardStore() {
      */
     rememberOrder(key, ids) {
       if (typeof key !== 'string' || !key) return []
-      var doc = edit()
+      var doc = read()
       var held = Array.isArray(doc.order[key]) ? doc.order[key] : []
       var known = Object.create(null)
       for (var i = 0; i < held.length; i++) known[held[i]] = true
@@ -1137,8 +1137,9 @@ function makeBoardStore() {
         added = true
       }
       if (added) {
-        doc.order[key] = next
-        save(doc)
+        var fresh = edit()
+        fresh.order[key] = next
+        save(fresh)
       }
       return next
     },

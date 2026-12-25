@@ -127,6 +127,24 @@ function sanitizeFavorites(value) {
   return out
 }
 
+/**
+ * The model selection a new conversation starts on, or null when none has
+ * been chosen yet. Only the three fields a selection is made of survive.
+ * @param {unknown} value - the candidate selection.
+ * @returns {?{provider: string, model: string, reasoningEffort?: string}} the accepted selection.
+ */
+function sanitizeNewSessionModel(value) {
+  if (!value || typeof value !== 'object') return null
+  var provider = typeof value.provider === 'string' ? value.provider.trim() : ''
+  var model = typeof value.model === 'string' ? value.model.trim() : ''
+  if (provider === '' || model === '') return null
+  var out = { provider: provider, model: model }
+  if (typeof value.reasoningEffort === 'string' && value.reasoningEffort !== '') {
+    out.reasoningEffort = value.reasoningEffort
+  }
+  return out
+}
+
 /** Persist the current preferences; storage failures are not fatal. */
 function persist() {
   try {
@@ -196,6 +214,13 @@ function applyPatch(patch) {
   // dead while it is open, the board's is not), so the two seats are checked
   // against each other here.
   if (next.boardKey === next.paletteKey) return 'conflict'
+  // The quick-capture window opens before the task window does, so a seat
+  // sitting on the task window's key would never be reached on the page.
+  if (next.requireKey === next.paletteKey) return 'conflict'
+  // The implement window opens before the task window too, so the same
+  // shadowing rule applies to its seat.
+  if (next.implementKey === next.paletteKey) return 'conflict'
+  if (next.recentKey === next.paletteKey) return 'conflict'
   // The model window's own group, checked after the two above so a seat it
   // shares with them is already holding its new value.
   for (var s = 0; s < MODEL_SEATS.length; s++) {
@@ -226,6 +251,7 @@ function applyPatch(patch) {
     if (patch[seat] !== undefined) next[seat] = !!patch[seat]
   }
   if (patch.favorites !== undefined) next.favorites = sanitizeFavorites(patch.favorites)
+  if (patch.newSessionModel !== undefined) next.newSessionModel = sanitizeNewSessionModel(patch.newSessionModel)
   settings = next
   persist()
   announce()
@@ -287,6 +313,21 @@ function repairKeys(next) {
     for (var bg = 0; bg < KEY_GROUPS[0].length; bg++) boardTaken[next[KEY_GROUPS[0][bg]]] = true
     next.boardKey = firstFree(DEFAULTS.boardKey, boardTaken)
   }
+  if (next.requireKey === next.paletteKey) {
+    var requireTaken = { [next.paletteKey]: true }
+    for (var rg = 0; rg < KEY_GROUPS[0].length; rg++) requireTaken[next[KEY_GROUPS[0][rg]]] = true
+    next.requireKey = firstFree(DEFAULTS.requireKey, requireTaken)
+  }
+  if (next.implementKey === next.paletteKey) {
+    var implementTaken = { [next.paletteKey]: true }
+    for (var ig = 0; ig < KEY_GROUPS[0].length; ig++) implementTaken[next[KEY_GROUPS[0][ig]]] = true
+    next.implementKey = firstFree(DEFAULTS.implementKey, implementTaken)
+  }
+  if (next.recentKey === next.paletteKey) {
+    var recentTaken = { [next.paletteKey]: true }
+    for (var qg = 0; qg < KEY_GROUPS[0].length; qg++) recentTaken[next[KEY_GROUPS[0][qg]]] = true
+    next.recentKey = firstFree(DEFAULTS.recentKey, recentTaken)
+  }
   // The model window's group, repaired last: it draws its members from the
   // two groups above, so their own repairs have to have settled first.
   for (var m = 0; m < MODEL_SEATS.length; m++) {
@@ -341,6 +382,32 @@ function migrateArchiveSeat(parsed, next) {
   return next
 }
 
+/**
+ * Move the pin seat aside for a store written before the implement window.
+ *
+ * `i` used to be the pin seat's shipped default and is now the implement
+ * window's. A store from that era has no `implementKey` at all, so without
+ * this the old `i` would be read back onto the pin seat and the new seat
+ * would be moved away from the key the user asked for. A pin seat still on
+ * the old default moves to the new default; a pin seat the user picked is
+ * left alone and the implement seat takes the first free letter.
+ * @param {object} parsed - the raw stored preferences.
+ * @param {object} next - the candidate preferences, migrated in place.
+ * @returns {object} the same object.
+ */
+function migrateImplementSeat(parsed, next) {
+  if (parsed.implementKey !== undefined) return next
+  next.implementKey = DEFAULTS.implementKey
+  if (next.pinKey !== 'i') return next
+  var taken = { [DEFAULTS.implementKey]: true }
+  for (var i = 0; i < KEY_GROUPS[0].length; i++) {
+    var seat = KEY_GROUPS[0][i]
+    if (seat !== 'pinKey') taken[next[seat]] = true
+  }
+  next.pinKey = firstFree(DEFAULTS.pinKey, taken)
+  return next
+}
+
 /** Read stored preferences over the defaults. */
 function load() {
   settings = defaults()
@@ -363,7 +430,13 @@ function load() {
   for (var field in next) {
     if (parsed[field] !== undefined) next[field] = parsed[field]
   }
+  // 900px, 720px, 560px and 500px were old shipped widths; a store that still
+  // carries one of those defaults moves with the current layout.
+  if (parsed.paletteWidth === 900 || parsed.paletteWidth === 720 || parsed.paletteWidth === 560 || parsed.paletteWidth === 500) {
+    next.paletteWidth = DEFAULTS.paletteWidth
+  }
   migrateArchiveSeat(parsed, next)
+  migrateImplementSeat(parsed, next)
   for (var n = 0; n < NUMERIC_SEATS.length; n++) {
     var seat = NUMERIC_SEATS[n]
     next[seat] = clampNumber(next[seat], LIMITS[seat], DEFAULTS[seat])
@@ -377,6 +450,7 @@ function load() {
     next[seat] = next[seat] !== false
   }
   next.favorites = sanitizeFavorites(next.favorites)
+  next.newSessionModel = sanitizeNewSessionModel(next.newSessionModel)
   settings = repairKeys(next)
   persist()
   announce()
@@ -395,4 +469,4 @@ function subscribe(watcher) {
   }
 }
 
-export { defaults, copy, isBindableKey, normalizeKey, keyLabel, clampNumber, sanitizeFavorites, applyPatch, repairKeys, load, subscribe }
+export { defaults, copy, isBindableKey, normalizeKey, keyLabel, clampNumber, sanitizeFavorites, sanitizeNewSessionModel, applyPatch, repairKeys, load, subscribe }

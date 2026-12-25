@@ -67,10 +67,11 @@ function renderBoard() {
   // would land on its cards. A host that reports no boxes — and the
   // first paint of all — answers nothing, and the pitch every panel is
   // planned at stands in (see `boardPanelHeights`).
-  var carried = boardPanelHeights()
-  var carriedWide = boardPanelWidths()
+  var carried = boardPanelHeights(BOARD.panels)
+  var carriedWide = boardPanelWidths(BOARD.panels)
   BOARD.stage.textContent = ''
   BOARD.nodes = []
+  BOARD.panels = []
   BOARD.looseNodes = Object.create(null)
   BOARD.stacks = []
   BOARD.dropZones = []
@@ -128,7 +129,9 @@ function renderBoard() {
   for (i = 0; i < pool.length; i++) titles[pool[i].id] = boardTitleOf(pool[i])
   BOARD.dupes = boardNameCollisions(titles)
   for (i = 0; i < blocks.length; i++) {
-    BOARD.stage.appendChild(buildBoardBlock(blocks[i], places[blocks[i].key], titles))
+    var panelNode = buildBoardBlock(blocks[i], places[blocks[i].key], titles)
+    BOARD.panels.push(panelNode)
+    BOARD.stage.appendChild(panelNode)
   }
   // The paper is sized last, because a panel is as tall as the
   // conversations in it and only the painted panels know that height:
@@ -136,7 +139,7 @@ function renderBoard() {
   // read rather than guessed, and the scrollbars the reader is about to
   // lean on describe the work that is actually there. A host that
   // reports no boxes falls back to the height every panel is planned at.
-  var extent = boardExtent(places, boardPanelHeights(), boardPanelWidths())
+  var extent = boardExtent(places, boardPanelHeights(BOARD.panels), boardPanelWidths(BOARD.panels))
   BOARD.extent = extent
   applyBoardZoom()
   // The links live under everything else, on one SVG sheet the size of
@@ -3023,10 +3026,9 @@ function pasteIntoComposer(text, sessionId) {
 
     function putInBox() {
       var root = composerRoot()
-      var here = sessionId ? currentSession() : null
-      var arrived = !sessionId || !here || here.id === sessionId
+      var arrived = composerOwns(root, sessionId)
       if (!root || !arrived) {
-        if (tries < 24) {
+        if (tries < PASTE_TRIES) {
           tries = tries + 1
           window.setTimeout(putInBox, 60)
           return
@@ -3044,6 +3046,40 @@ function pasteIntoComposer(text, sessionId) {
       })
     }
   })
+}
+
+/** How many polling beats a hand-over waits for its box to belong to the target. */
+var PASTE_TRIES = 60
+
+/**
+ * Whether the message box on screen belongs to the intended conversation.
+ *
+ * The host marks the conversation skeleton with `data-conversation-session`,
+ * which is the one reading that changes with the DOM itself. The session
+ * list updates a beat before the view does, so trusting `currentSession()`
+ * alone let a new conversation's words land in the old box and vanish with
+ * it. When the host carries no such marker, fall back to the old reading.
+ * @param {Element|null} root - the message box root.
+ * @param {string} [sessionId] - the conversation the words belong to.
+ * @returns {boolean} whether the box is the right one.
+ */
+function composerOwns(root, sessionId) {
+  if (!root) return false
+  if (!sessionId) return true
+  if (typeof root.closest === 'function') {
+    var content = null
+    try {
+      content = root.closest('[data-conversation-content]')
+    } catch (error) {
+      content = null
+    }
+    if (content && typeof content.getAttribute === 'function') {
+      var owner = String(content.getAttribute('data-conversation-session') || '')
+      if (owner) return owner === sessionId
+    }
+  }
+  var here = currentSession()
+  return !here || here.id === sessionId
 }
 
 /**
@@ -3213,85 +3249,6 @@ function seatCaretAtEnd(root) {
   }
 }
 
-/**
- * Put the caret at the start of the box's content.
- *
- * The mirror of `seatCaretAtEnd`, and it exists for the one thing the box
- * gains from being written into at the top: a title goes above whatever the
- * reader has already typed, and typing into a box is the only way this host
- * has accepted words without replacing the draft.
- * @param {Element} root - the editor root.
- * @returns {void}
- */
-function seatCaretAtStart(root) {
-  if (!root) return
-  if (typeof root.setSelectionRange === 'function' && typeof root.value === 'string') {
-    try {
-      root.setSelectionRange(0, 0)
-      return
-    } catch (error) {
-      // Fall through to the range, which is what a rich editor wants.
-    }
-  }
-  try {
-    if (!window.getSelection || typeof document.createRange !== 'function') return
-    var range = document.createRange()
-    range.selectNodeContents(root)
-    range.collapse(true)
-    var selection = window.getSelection()
-    if (!selection) return
-    selection.removeAllRanges()
-    selection.addRange(range)
-  } catch (error) {
-    // A host that refuses the range keeps its own caret; the words still land.
-  }
-}
-
-/**
- * Put a title the reader just wrote at the top of the message box.
- *
- * The title travels as the message's first line, a blank line below it, and
- * whatever the reader had already typed after that: the host has nowhere to
- * keep a title otherwise, and a first line is what every reader and every
- * model already sees. Enter in the field is the press that means this, so
- * the field is emptied only once the box has taken the words — a box that
- * refuses them leaves the line where the reader can try again.
- * @param {Element} input - the title field.
- * @returns {boolean} whether the box took the title.
- */
-function commitComposerTitle(input) {
-  var title = String((input && input.value) || '').replace(/\s+/g, ' ').trim()
-  if (!title) return false
-  var root = composerRoot()
-  if (!root || !isComposerEditor(root)) {
-    showToast(paletteText('composerTitleNoBox'))
-    return false
-  }
-  // A plain field answers its own way: its value is the draft, and the
-  // selection range is where the words go. Read off the tag rather than off
-  // a value property, because a host's editor root may carry one too.
-  var plain = root.tagName === 'TEXTAREA' || root.tagName === 'INPUT'
-  if (plain) {
-    root.value = title + BLANK_LINE + root.value
-    try {
-      if (typeof root.dispatchEvent === 'function') {
-        root.dispatchEvent(new Event('input', { bubbles: true }))
-      }
-    } catch (error) {
-      /* a host that refuses the event still has the words */
-    }
-    input.value = ''
-    return true
-  }
-  focusComposer()
-  seatCaretAtStart(root)
-  var typed = putThroughEditor(root, title + BLANK_LINE)
-  seatCaretAtEnd(root)
-  if (!typed) return false
-  input.value = ''
-  return true
-}
-
 /** The conversations with a hand-over in flight, so one flush is not two. */
 var HANDOFF_FLUSHING = Object.create(null)
 
@@ -3377,8 +3334,7 @@ function flushHandoff(sessionId) {
 function pasteIntoBoxNow(text, sessionId) {
   var root = composerRoot()
   if (!root) return null
-  var here = sessionId ? currentSession() : null
-  if (here && here.id !== sessionId) return null
+  if (!composerOwns(root, sessionId)) return null
   focusComposer()
   seatCaretAtEnd(root)
   // The words land at the end of the box, after a blank line when the reader
@@ -5050,7 +5006,8 @@ function handCardToSession(cardId, sessionId, text) {
   // box is asked for, not assumed: a page mounted over a conversation that
   // still counts as current has no composer to paste into.
   var here = currentSession()
-  if (here && here.id === sessionId && composerRoot()) flushHandoff(sessionId)
+  var root = composerRoot()
+  if (here && here.id === sessionId && root && composerOwns(root, sessionId)) flushHandoff(sessionId)
 }
 
 /**
@@ -5109,4 +5066,4 @@ function boardCloseMenus() {
   closeVerdictMenu()
 }
 
-export { boardSettleEdits, boardCloseMenus, commitComposerTitle, nameSessionForCard, handCardToSession, sendToDone, bringBackFromDone, pasteIntoComposer, renderBoard, renderBoardOnStatus, startDayTimer, stopDayTimer, stopBoardClock, addBoardCard, addBoardCardAt, commitGoalIntent, closeIdeaFocus, buildBoardCard, settleBoardCardForPress, closeIdeaMenu, closeSeatMenu, closeGoalMenu, closeVerdictMenu, closeSessionMenu, boardNoteDone, openIdeaFocus, flushHandoff }
+export { boardSettleEdits, boardCloseMenus, nameSessionForCard, handCardToSession, sendToDone, bringBackFromDone, pasteIntoComposer, renderBoard, renderBoardOnStatus, startDayTimer, stopDayTimer, stopBoardClock, addBoardCard, addBoardCardAt, commitGoalIntent, closeIdeaFocus, buildBoardCard, settleBoardCardForPress, closeIdeaMenu, closeSeatMenu, closeGoalMenu, closeVerdictMenu, closeSessionMenu, boardNoteDone, openIdeaFocus, flushHandoff }

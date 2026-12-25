@@ -604,6 +604,11 @@ function installWindowCSS() {
     '.dshv-window ::-webkit-scrollbar-thumb{background:rgba(140,140,150,0.42);border:2px solid transparent;border-radius:999px;background-clip:padding-box;}',
     '.dshv-window ::-webkit-scrollbar-thumb:hover{background:rgba(140,140,150,0.65);background-clip:padding-box;}',
     '.dshv-window ::-webkit-scrollbar-corner{background:transparent;}',
+    '.dshv-task-row:hover,.dshv-recent-row:hover{background:var(--dsw-alias-interactive-bg-hover,rgba(255,255,255,0.04));}',
+    '.dshv-task-action:hover{color:var(--dsw-alias-label-primary,#ffffff);background:var(--dsw-alias-interactive-bg-active,rgba(255,255,255,0.08));}',
+    '.dshv-task-header-btn:hover,.dshv-task-header-text:hover{background:var(--dsw-alias-interactive-bg-hover,rgba(255,255,255,0.06));color:var(--dsw-alias-label-primary,#f0f0f4);}',
+    '.dshv-task-add:hover{background:var(--dsw-alias-interactive-bg-active,rgba(167,139,250,0.14));border-color:var(--dsw-alias-border-l3,rgba(167,139,250,0.32));color:var(--dsw-alias-label-primary,#e4dcff);}',
+    '.dshv-task-delete:hover{color:var(--dsw-alias-state-error-primary,#f87171);}',
   ].join('\n')
   try {
     head.appendChild(style)

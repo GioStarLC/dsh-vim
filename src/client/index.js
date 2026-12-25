@@ -32,6 +32,10 @@
 import { apply } from './activation.js'
 
 const name = 'dsh-vim'
-const inject = ['slots', 'locale']
+// `uiSession.sessionStatus` is a sub-service under a dotted name: Cordis
+// refuses to read it unless the name itself is injected. The parent
+// `uiSession` stays out of this list — it is probed with `ctx.get`, so a
+// host that omits it costs the task window only.
+const inject = ['slots', 'locale', 'uiSession.sessionStatus']
 
 export { name, inject, apply }

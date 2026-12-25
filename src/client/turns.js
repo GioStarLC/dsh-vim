@@ -1,7 +1,8 @@
 /**
- * Turn counts read out of the shell: a count lives behind a session scope
- * the host has to open, so the reads are queued, budgeted and remembered.
- * The window that asked supplies the repaint; nothing here paints.
+ * Turn counts and last prompts read out of the shell: the host serves them
+ * through a passive per-session projection read that opens nothing, so the
+ * reads are queued, budgeted, cancellable and remembered. The window that
+ * asked supplies the repaint; nothing here paints.
  */
 import { BOARD } from './board-state.js'
 
@@ -17,16 +18,16 @@ export function setSaidRepaint(fn) {
   saidRepaint = fn || function () {}
 }
 
-import { PEEK_CONCURRENCY, PEEK_SOURCE, PEEK_TIMEOUT_MS } from './constants.js'
-import { taskServices } from './sessions.js'
+import { PEEK_CONCURRENCY, PEEK_TIMEOUT_MS } from './constants.js'
+import { readSessionProjections, taskServices } from './sessions.js'
 
 /**
  * The turn counts this plugin has read out of the shell.
  *
- * A count cannot be asked for casually: the number lives behind a session
- * scope the shell has to open to answer, so asking costs a retain and
- * releasing it later. Keeping what we have already read is what lets a row
- * show its count without opening every conversation on the list again.
+ * A count cannot be asked for casually: the host has to fold the whole
+ * conversation log to answer, so every read costs work on the host and can be
+ * cancelled. Keeping what we have already read is what lets a row show its
+ * count without reading every conversation on the list again.
  *
  * Everything about that — what has been read, what is still owed, what is
  * out being asked for — lives here, so no caller of a count has to know any
@@ -54,8 +55,8 @@ var SAID = makeSaidPeek()
  * `read of(id)` answers what we know; `take(summary)` queues one we do not
  * and starts what the budget allows; `release()` drops everything owed,
  * which is what closing the window has to do — a peek landing later would
- * repaint a list that is gone, and would leave conversations held open on
- * behalf of a window nobody is looking at.
+ * repaint a list that is gone, and a read still running would compete with
+ * the conversation the reader just switched to.
  *
  * @returns {object} the ledger.
  */
@@ -87,14 +88,17 @@ function makeTurnPeek() {
       return !!inflight[id]
     },
     /** Start as many queued asks as the concurrency budget allows. */
-    drain(take, paint) {
-      while (active < PEEK_CONCURRENCY && queue.length) {
+    drain(take, paint, budget) {
+      var cap = typeof budget === 'number' ? budget : Infinity
+      var started = 0
+      while (active < PEEK_CONCURRENCY && queue.length && started < cap) {
         var summary = queue.shift()
         if (this.read(summary) !== null) {
           delete inflight[summary.id]
           continue
         }
         active++
+        started++
         take(summary, this, {
           settle: (id, turns, updatedAt) => {
             if (typeof turns === 'number') values[id] = { updatedAt: updatedAt, turns: turns }
@@ -228,18 +232,71 @@ function turnsOf(summary) {
 }
 
 /**
+ * Read one projection value for a conversation without opening a session.
+ *
+ * The host answers from its passive observation read, which neither
+ * activates nor connects the session. The read carries an abort signal, so
+ * closing the window or switching away cancels it on the host as well — no
+ * work is left running behind the navigation. Every other exit (value,
+ * timeout, a host that throws) releases the read too.
+ * @param {object} summary - session summary.
+ * @param {object} book - the ledger that asked for this read.
+ * @param {string} key - the projection key wanted.
+ * @param {function(*):void} done - receives the value, or undefined when none came.
+ */
+function watchProjection(summary, book, key, done) {
+  var settled = false
+  var controller = null
+  var timer = null
+
+  function finish(value) {
+    if (settled) return
+    settled = true
+    if (timer) window.clearTimeout(timer)
+    if (controller) {
+      try {
+        controller.abort()
+      } catch (error) {
+        /* the signal is already gone; nothing to abort */
+      }
+    }
+    done(value)
+  }
+
+  book.watch(summary.id, function () {
+    finish(undefined)
+  })
+  try {
+    if (typeof AbortController === 'function') controller = new AbortController()
+    var pending = readSessionProjections(summary.id, controller ? controller.signal : undefined)
+    if (!pending) {
+      finish(undefined)
+      return
+    }
+    timer = window.setTimeout(function () {
+      finish(undefined)
+    }, PEEK_TIMEOUT_MS)
+    pending.then(function (values) {
+      var value = values ? values[key] : undefined
+      finish(value === undefined ? null : value)
+    }, function () {
+      finish(undefined)
+    })
+  } catch (error) {
+    finish(undefined)
+  }
+}
+
+/**
  * Queue a turn count for every loaded row that does not have one yet.
  *
  * Nothing here can fail loudly and nothing blocks the window: rows render
  * with the count absent, and a count paints itself in when it lands. The
- * shell serves `sessionStats` per session, so the only way to read it for
- * a conversation that is not open is to briefly retain that conversation
- * under a private source — never `mainView`, see PEEK_SOURCE.
+ * shell serves `sessionStats` per session through its passive projection
+ * read, which opens nothing; the window never retains a session of its own.
  */
 function requestTurns(rows, paint) {
-  var services = taskServices()
-  var sessions = services && services.controller
-  if (!sessions || typeof sessions.retainScope !== 'function') return
+  if (!taskServices()) return
   for (var i = 0; i < rows.length; i++) {
     var summary = rows[i]
     if (turnsOf(summary) !== null || TURNS.pending(summary.id)) continue
@@ -252,7 +309,7 @@ function requestTurns(rows, paint) {
 function drainPeeks(paint) {
   TURNS.drain(peekTurns, function () {
     if (paint) paint()
-  })
+  }, PEEK_CONCURRENCY)
 }
 
 /**
@@ -321,134 +378,36 @@ function promptOf(outline) {
  * own fold of every turn into `{ turn, seq, prompt, response }`, the prompt
  * already collapsed to one line and clipped - which is what lets a card say
  * what a conversation is about without paging a transcript for it. The
- * scope is released on every path, and a session that never answers loses
- * its hold at PEEK_TIMEOUT_MS rather than for as long as the page lives.
+ * projection is read through the list feed (or an observation refresh), so no
+ * session scope is held, and a session that never answers loses its wait at
+ * PEEK_TIMEOUT_MS rather than for as long as the page lives.
  * @param {object} summary - session summary.
  * @param {object} book - the ledger that asked for this read.
  * @param {object} sink - what to do with the answer, and who to tell.
  */
 function peekSaid(summary, book, sink) {
-  var settled = false
-  var reference = null
-  var off = null
-  var timer = null
-
-  function finish(text) {
-    if (settled) return
-    settled = true
-    if (timer) window.clearTimeout(timer)
-    if (off) {
-      try {
-        off()
-      } catch (error) {
-        /* the host is already gone; nothing to do */
-      }
-    }
-    if (reference) {
-      try {
-        reference.release()
-      } catch (error) {
-        /* ditto */
-      }
-    }
+  watchProjection(summary, book, 'turnOutline', function (outline) {
+    var text = Array.isArray(outline) ? promptOf(outline) : ''
     sink.clear(summary.id)
-    sink.settle(summary.id, summary.updatedAt, typeof text === 'string' ? text : '')
+    sink.settle(summary.id, summary.updatedAt, text)
     sink.done()
     if (sink.paint) sink.paint()
-  }
-
-  book.watch(summary.id, finish)
-  try {
-    var services = taskServices()
-    if (!services || !services.controller || typeof services.controller.retainScope !== 'function') {
-      finish()
-      return
-    }
-    reference = services.controller.retainScope(summary.id, PEEK_SOURCE)
-    // A conversation that is not on screen has no binding until the host has
-    // opened it, so the read waits for the reference: "not open yet" is not
-    // the same answer as "has nothing to say".
-    var ready = reference && reference.ready
-    function read() {
-      if (settled) return
-      try {
-        var projections = reference && reference.binding && reference.binding.session
-          ? reference.binding.session.projections
-          : null
-        if (!projections || typeof projections.faceOf !== 'function') {
-          finish()
-          return
-        }
-        var outline = projections.faceOf('turnOutline')
-        function accept() {
-          var list = outline && typeof outline.getSnapshot === 'function'
-            ? outline.getSnapshot()
-            : undefined
-          if (!Array.isArray(list)) return false
-          finish(promptOf(list))
-          return true
-        }
-        if (!accept() && typeof outline.subscribe === 'function') {
-          off = outline.subscribe(function () {
-            accept()
-          })
-          timer = window.setTimeout(function () {
-            finish()
-          }, PEEK_TIMEOUT_MS)
-          // The value may have landed between the read and the subscription.
-          accept()
-        } else if (!settled) {
-          finish()
-        }
-      } catch (error) {
-        finish()
-      }
-    }
-    if (ready && typeof ready.then === 'function') {
-      ready.then(read, function () {
-        finish()
-      })
-    } else {
-      read()
-    }
-  } catch (error) {
-    finish()
-  }
+  })
 }
 
 /**
- * Read one session's `sessionStats.turns` and let go of it again.
+ * Read one session's `sessionStats.turns`, without opening the session.
  *
- * The reference is released on every path — value, cancel, timeout, or a
- * throwing host — because a held one keeps a whole session scope alive.
+ * The value comes from the host's projection refresh (an observation that
+ * never connects or retains the session) or from the list snapshot; nothing
+ * is held open between asks.
  * @param {object} summary - session summary.
  * @param {object} book - the ledger that asked for this read.
  * @param {object} sink - what to do with the answer, and who to tell.
  */
 function peekTurns(summary, book, sink) {
-  var settled = false
-  var reference = null
-  var off = null
-  var timer = null
-
-  function finish(turns) {
-    if (settled) return
-    settled = true
-    if (timer) window.clearTimeout(timer)
-    if (off) {
-      try {
-        off()
-      } catch (error) {
-        /* the host is already gone; nothing to do */
-      }
-    }
-    if (reference) {
-      try {
-        reference.release()
-      } catch (error) {
-        /* ditto */
-      }
-    }
+  watchProjection(summary, book, 'sessionStats', function (stats) {
+    var turns = stats && typeof stats.turns === 'number' ? stats.turns : null
     sink.clear(summary.id)
     sink.settle(summary.id, turns, summary.updatedAt)
     sink.done()
@@ -456,41 +415,7 @@ function peekTurns(summary, book, sink) {
     // is also where the asking window opens the next slot: the queue is per
     // window, and only the window knows whether it still wants the rest.
     if (sink.paint) sink.paint()
-  }
-
-  book.watch(summary.id, finish)
-  try {
-    var services = taskServices()
-    reference = services.controller.retainScope(summary.id, PEEK_SOURCE)
-    var projections = reference && reference.binding && reference.binding.session
-      ? reference.binding.session.projections
-      : null
-    if (!projections || typeof projections.faceOf !== 'function') {
-      finish()
-      return
-    }
-    var face = projections.faceOf('sessionStats')
-    function accept() {
-      var value = face.getSnapshot()
-      if (!value) return false
-      finish(typeof value.turns === 'number' ? value.turns : null)
-      return true
-    }
-    if (!accept() && typeof face.subscribe === 'function') {
-      off = face.subscribe(function () {
-        accept()
-      })
-      timer = window.setTimeout(function () {
-        finish()
-      }, PEEK_TIMEOUT_MS)
-      // The value may have landed between the read and the subscription.
-      accept()
-    } else if (!settled) {
-      finish()
-    }
-  } catch (error) {
-    finish()
-  }
+  })
 }
 
 /** Drop every queued and in-flight peek; the window closed or unloaded. */

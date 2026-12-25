@@ -36,7 +36,6 @@ check('the settings page is registered on the settings.section slot', () => {
     [
       'settings.section',
       'conversation.composer.dock',
-      'conversation.input.left',
       'main',
       'sidebar.panellist',
       'main',

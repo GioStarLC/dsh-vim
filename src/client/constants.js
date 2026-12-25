@@ -10,6 +10,12 @@ var NS = 'dsh-vim'
 /** Where the browser keeps this plugin's preferences. */
 var STORAGE_KEY = 'dsh-vim/settings/v1'
 
+/** Where the browser keeps the files opened in the host's right sidebar. */
+var RECENT_DOCS_KEY = 'dsh-vim/recent-docs/v1'
+
+/** How many recent documents are kept. */
+var RECENT_DOCS_LIMIT = 60
+
 /** Subtrees that must keep receiving raw keystrokes (terminal helper input). */
 var RAW_INPUT_SELECTOR = '.xterm'
 
@@ -69,6 +75,18 @@ var SEND_HAND_BACK_MS = [0, 120]
 var DOUBLE_ENTER_MS = 250
 
 /**
+ * How long the reasoning key waits after the last press before it writes the
+ * level it moved to.
+ *
+ * Every write makes the host reload its whole model catalog, which takes
+ * seconds and leaves the composer's own Effort row on the old level until it
+ * finishes — so a burst of presses must cost one reload, not one each. Short
+ * enough that a single press lands while the reader is still looking at the
+ * notice.
+ */
+var EFFORT_COMMIT_MS = 400
+
+/**
  * Set on a keydown this plugin rewrote and handed back to the message box.
  *
  * Such a copy bubbles up to this plugin's own capture listener on `window`,
@@ -95,7 +113,7 @@ var REWRITTEN_FLAG = '__dshVimRewritten'
  */
 var SEND_MODES = ['host', 'newline', 'silent', 'double']
 
-/** Shipped defaults: d down, e up, space into the message box, f the task window, j the board, i onto the board. */
+/** Shipped defaults: d down, e up, space into the message box, f the task window, j the board, u recent docs, i implement needs, b onto the board. */
 var DEFAULTS = {
   downKey: 'd',
   upKey: 'e',
@@ -105,7 +123,10 @@ var DEFAULTS = {
   modelLevelKey: 'Tab',
   boardKey: 'j',
   noteKey: 'n',
-  pinKey: 'i',
+  recentKey: 'u',
+  pinKey: 'b',
+  requireKey: 'r',
+  implementKey: 'i',
   paletteKey: 'f',
   paletteRenameKey: 'r',
   paletteUpKey: 'e',
@@ -113,9 +134,13 @@ var DEFAULTS = {
   paletteEnterKey: 'o',
   paletteStageKey: 's',
   paletteArchiveKey: 'g',
+  palettePinKey: 'p',
+  paletteSearchKey: '/',
+  paletteNewKey: 'n',
+  paletteConfigKey: 'c',
   paletteFont: 13,
   palettePlace: 'top',
-  paletteWidth: 900,
+  paletteWidth: 680,
   paletteHeight: 82,
   paletteRow: 7,
   step: 140,
@@ -127,8 +152,11 @@ var DEFAULTS = {
   sendBlurs: true,
   sendMode: 'host',
   snapshotKeepDays: 3650,
+  contextPromptEnabled: true,
+  contextPromptTokens: 100000,
   autoRename: true,
   favorites: [],
+  newSessionModel: null,
 }
 
 /**
@@ -142,11 +170,11 @@ var DEFAULTS = {
  * five are live at the same time.
  */
 var KEY_GROUPS = [
-  ['downKey', 'upKey', 'focusKey', 'effortKey', 'modelKey', 'boardKey', 'noteKey', 'pinKey'],
+  ['downKey', 'upKey', 'focusKey', 'effortKey', 'modelKey', 'boardKey', 'noteKey', 'recentKey', 'pinKey', 'requireKey', 'implementKey'],
   // The pin key is live in both places: on the page it acts on the
   // conversation on screen, and inside the task window on the selected row.
   // A seat that answers in two places has to be checked against both.
-  ['paletteKey', 'paletteRenameKey', 'paletteUpKey', 'paletteDownKey', 'paletteEnterKey', 'paletteStageKey', 'paletteArchiveKey', 'pinKey'],
+  ['paletteKey', 'paletteRenameKey', 'paletteUpKey', 'paletteDownKey', 'paletteEnterKey', 'paletteStageKey', 'paletteArchiveKey', 'palettePinKey', 'paletteSearchKey', 'paletteNewKey', 'paletteConfigKey', 'pinKey'],
 ]
 
 /**
@@ -162,7 +190,7 @@ var KEY_GROUPS = [
 var MODEL_SEATS = ['modelKey', 'effortKey', 'paletteUpKey', 'paletteDownKey', 'modelLevelKey']
 
 /** Preferences that are plain numbers, clamped to LIMITS. */
-var NUMERIC_SEATS = ['step', 'tau', 'repeatDelay', 'paletteFont', 'paletteWidth', 'paletteHeight', 'paletteRow', 'snapshotKeepDays']
+var NUMERIC_SEATS = ['step', 'tau', 'repeatDelay', 'paletteFont', 'paletteWidth', 'paletteHeight', 'paletteRow', 'snapshotKeepDays', 'contextPromptTokens']
 
 /**
  * Preferences that are a plain on/off, and are read as "on unless the user
@@ -175,7 +203,7 @@ var NUMERIC_SEATS = ['step', 'tau', 'repeatDelay', 'paletteFont', 'paletteWidth'
  * preference we cannot forget to handle: adding one seat is a `DEFAULTS`
  * entry plus its name, and every other path asks this list.
  */
-var BOOL_SEATS = ['escapeBlurs', 'spaceBlurs', 'switchBlurs', 'sendBlurs', 'autoRename']
+var BOOL_SEATS = ['escapeBlurs', 'spaceBlurs', 'switchBlurs', 'sendBlurs', 'autoRename', 'contextPromptEnabled']
 
 /** Where the task window may sit on screen. */
 var PLACES = ['top', 'center', 'bottom']
@@ -571,34 +599,37 @@ var BOARD_GOAL_MENU_W = 140
  * the second thing looked at.
  *
  * The name takes the slack, so one long name cannot push anything aside.
- * Everything after it is metadata, right-aligned as one block. The `here`
- * tag stays immediately after the name — it says "this row is the
- * conversation you are in", which is part of the row's identity rather than
- * a detail to go looking for.
+ * Quick actions follow the name, then the stage, turn count and time.
+ * The "you are here" tag rides inside the name cell instead of taking a column.
  *
- * There is no folder cell: a track sized off the folder names on screen
- * would change width the moment the reader pressed `d`, and every row
- * already on screen would shift sideways with it. A folder that still needs
- * naming rides inside the name cell instead (see
- * `PALETTE_UI.folderPrefix`).
+ * There is no folder cell: the workspace heading names the folder once above
+ * its rows, so no row track has to be sized off it.
  */
-var ROW_CELLS = ['status', 'name', 'here', 'phase', 'turns', 'meta']
+var ROW_CELLS = ['status', 'name', 'actions', 'tags', 'turns', 'meta']
 
-/**
- * The conversation stages this plugin tracks, as a cycle. `idle` is the
- * absence of a stage — a conversation nobody has marked yet — so it is not
- * one of the labelled members here; cycling off the last member lands back
- * on it, and from idle the first press lands on the first member.
- *
- * This list is the stage module's own vocabulary. It is deliberately free
- * of where a stage comes from (a hand press now, a goal projection or an
- * agent-written mark later): a source writes one of these values in, the
- * chip reads one out, and neither needs the other.
- */
-var PHASES = ['discuss', 'code', 'check']
+/** Where this plugin persists its tag vocabulary and per-conversation tags. */
+var TAGS_KEY = 'dsh-vim/tags/v1'
 
-/** Where this plugin persists per-conversation stages. */
-var PHASES_KEY = 'dsh-vim/phases/v1'
+/** The colours a tag may wear, in the order the picker lays them out. */
+var TAG_COLORS = ['#a78bfa', '#60a5fa', '#34d399', '#fbbf24', '#fb923c', '#fb7185', '#f472b6', '#22d3ee', '#a3e635', '#94a3b8']
+
+/** The tags a fresh store starts with. */
+var DEFAULT_TAGS = [
+  { id: 'main', name: '主线', color: '#a78bfa' },
+  { id: 'side', name: '副线', color: '#60a5fa' },
+]
+
+/** The fixed per-workspace order of conversations the task window has seen. */
+var SESSION_ORDER_KEY = 'dsh-vim/order/v1'
+
+/** Which workspaces the task window is filtering out, by workspace id. */
+var SESSION_FILTER_KEY = 'dsh-vim/filter/v1'
+
+/** The task window's visibility store: today's list, hidden rows, last content day. */
+var VISIBILITY_KEY = 'dsh-vim/f-visibility/v1'
+
+/** Where the improvement points written per workspace live. */
+var REQUIREMENTS_KEY = 'dsh-vim/requirements/v1'
 
 /**
  * Retention source used to peek at one session's projections.
@@ -625,6 +656,7 @@ var LIMITS = {
   paletteHeight: { min: 40, max: 95, step: 1, unit: ' vh' },
   paletteRow: { min: 3, max: 14, step: 1, unit: ' px' },
   snapshotKeepDays: { min: 7, max: 3650, step: 1, unit: ' 天' },
+  contextPromptTokens: { min: 20000, max: 500000, step: 10000, unit: ' tokens' },
 }
 
 /** Auto-repeat cadence, deliberately not user-facing. */
@@ -668,4 +700,4 @@ var BOARD_UNDO_MS = 5000
 var BOARD_TITLE_SETTLE_MS = 4000
 
 
-export { BOARD_UNDO_MS, BOARD_TITLE_SETTLE_MS, CHAR_NEWLINE, NS, STORAGE_KEY, RAW_INPUT_SELECTOR, COMPOSER_SELECTOR, MODAL_SELECTOR, ACTIVATING_SELECTOR, TRIGGER_MENU_SELECTOR, FOCUS_REQUEST_MS, SEND_HAND_BACK_MS, DOUBLE_ENTER_MS, REWRITTEN_FLAG, SEND_MODES, DEFAULTS, KEY_GROUPS, MODEL_SEATS, NUMERIC_SEATS, BOOL_SEATS, PLACES, PENDING_LABELS, PALETTE_LIMIT, PALETTE_STEP, PALETTE_WINDOW_MS, DONE_PULSE_MS, BOARD_KEY, BOARD_STORE_VERSION, NOTE_KEY, HANDOFF_KEY, HISTORY_DB_NAME, HISTORY_DB_VERSION, HISTORY_STORE_DAYS, HISTORY_STORE_META, HISTORY_BACKUP_KEY, JOURNAL_DB_NAME, JOURNAL_DB_VERSION, JOURNAL_STORE_EVENTS, SNAPSHOT_MOMENT_KEY, CARRY_KEY, SNAPSHOT_VERSION, SNAPSHOT_KEEP_DEFAULT, DAY_MS, BOARD_STORE_RETRY_MS, BOARD_PRUNE_MS, HISTORY_EXPORT_KIND, BOARD_CARRY_DROP_DAYS, BOARD_PANEL_ID, OVERVIEW_PANEL_ID, BOARD_INBOX, BOARD_DONE, VERDICT_KEYS, BOARD_BLOCK_W, BOARD_BLOCK_H, BOARD_BLOCK_GAP_X, BOARD_BLOCK_GAP_Y, BOARD_BLOCK_PITCH_X, BOARD_BLOCK_PITCH_Y, BOARD_BLOCK_COLUMNS, BOARD_ROW_COLUMNS, BOARD_CARD_W, BOARD_BLOCK_PAD, BOARD_COLUMN_GAP, BOARD_CARD_CHROME_H, BOARD_CARD_LINE_H, BOARD_FLOAT_W, BOARD_GOAL_NAME_MAX, BOARD_GOAL_INTENT_MAX, BOARD_EDITOR_MIN_ROWS, BOARD_NOTE_BODY_ROWS, BOARD_DONE_PREVIEW, BOARD_EDITOR_MAX_ROWS, BOARD_CANVAS_EDGE, BOARD_TIDY_GAP, BOARD_TIDY_STEP, BOARD_BLOCK_HEAD_H, BOARD_TIDY_GLIDE, BOARD_MIN_FONT, BOARD_ZOOM_MIN, BOARD_ZOOM_MAX, BOARD_ZOOM_FIT_MIN, BOARD_ZOOM_STEP, BOARD_FIT_PAD, BOARD_TIDY_COLUMNS, BOARD_SLOTS, BOARD_SLOP, BOARD_SORT_EDGE, BOARD_GOAL_MENU_W, ROW_CELLS, PHASES, PHASES_KEY, PEEK_SOURCE, PEEK_CONCURRENCY, PEEK_TIMEOUT_MS, LIMITS, REPEAT_INTERVAL, MIN_REPEAT_INTERVAL, REPEAT_RAMP, BOARD_NOTE_INDENT, BOARD_CARD_MENU_H }
+export { BOARD_UNDO_MS, BOARD_TITLE_SETTLE_MS, CHAR_NEWLINE, NS, STORAGE_KEY, RECENT_DOCS_KEY, RECENT_DOCS_LIMIT, RAW_INPUT_SELECTOR, COMPOSER_SELECTOR, MODAL_SELECTOR, ACTIVATING_SELECTOR, TRIGGER_MENU_SELECTOR, FOCUS_REQUEST_MS, SEND_HAND_BACK_MS, DOUBLE_ENTER_MS, EFFORT_COMMIT_MS, REWRITTEN_FLAG, SEND_MODES, DEFAULTS, KEY_GROUPS, MODEL_SEATS, NUMERIC_SEATS, BOOL_SEATS, PLACES, PENDING_LABELS, PALETTE_LIMIT, PALETTE_STEP, PALETTE_WINDOW_MS, DONE_PULSE_MS, BOARD_KEY, BOARD_STORE_VERSION, NOTE_KEY, HANDOFF_KEY, HISTORY_DB_NAME, HISTORY_DB_VERSION, HISTORY_STORE_DAYS, HISTORY_STORE_META, HISTORY_BACKUP_KEY, JOURNAL_DB_NAME, JOURNAL_DB_VERSION, JOURNAL_STORE_EVENTS, SNAPSHOT_MOMENT_KEY, CARRY_KEY, SNAPSHOT_VERSION, SNAPSHOT_KEEP_DEFAULT, DAY_MS, BOARD_STORE_RETRY_MS, BOARD_PRUNE_MS, HISTORY_EXPORT_KIND, BOARD_CARRY_DROP_DAYS, BOARD_PANEL_ID, OVERVIEW_PANEL_ID, BOARD_INBOX, BOARD_DONE, VERDICT_KEYS, BOARD_BLOCK_W, BOARD_BLOCK_H, BOARD_BLOCK_GAP_X, BOARD_BLOCK_GAP_Y, BOARD_BLOCK_PITCH_X, BOARD_BLOCK_PITCH_Y, BOARD_BLOCK_COLUMNS, BOARD_ROW_COLUMNS, BOARD_CARD_W, BOARD_BLOCK_PAD, BOARD_COLUMN_GAP, BOARD_CARD_CHROME_H, BOARD_CARD_LINE_H, BOARD_FLOAT_W, BOARD_GOAL_NAME_MAX, BOARD_GOAL_INTENT_MAX, BOARD_EDITOR_MIN_ROWS, BOARD_NOTE_BODY_ROWS, BOARD_DONE_PREVIEW, BOARD_EDITOR_MAX_ROWS, BOARD_CANVAS_EDGE, BOARD_TIDY_GAP, BOARD_TIDY_STEP, BOARD_BLOCK_HEAD_H, BOARD_TIDY_GLIDE, BOARD_MIN_FONT, BOARD_ZOOM_MIN, BOARD_ZOOM_MAX, BOARD_ZOOM_FIT_MIN, BOARD_ZOOM_STEP, BOARD_FIT_PAD, BOARD_TIDY_COLUMNS, BOARD_SLOTS, BOARD_SLOP, BOARD_SORT_EDGE, BOARD_GOAL_MENU_W, ROW_CELLS, TAGS_KEY, TAG_COLORS, DEFAULT_TAGS, SESSION_ORDER_KEY, SESSION_FILTER_KEY, VISIBILITY_KEY, REQUIREMENTS_KEY, PEEK_SOURCE, PEEK_CONCURRENCY, PEEK_TIMEOUT_MS, LIMITS, REPEAT_INTERVAL, MIN_REPEAT_INTERVAL, REPEAT_RAMP, BOARD_NOTE_INDENT, BOARD_CARD_MENU_H }

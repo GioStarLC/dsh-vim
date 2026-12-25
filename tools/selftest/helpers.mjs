@@ -47,18 +47,6 @@ function sendHintText() {
 }
 
 /**
- * Render the input bar's title field, which is registered in that row's list.
- * @returns {object} the rendered element.
- */
-function renderComposerTitle() {
-  const entries = ctx.log.slots['conversation.input.left'] ?? []
-  const entry = entries.find((each) => each.spec.id === 'dsh-vim-title')
-  if (!entry) throw new Error('the title field was never contributed to the input bar; slots=' + Object.keys(ctx.log.slots).join('|') + '; injected=' + ctx.log.injected.join('|'))
-  ReactStub.reset()
-  return entry.component({ t: (k) => k })
-}
-
-/**
  * Publish a catalogue of conversations, oldest-first in the id list so the
  * ordering assertion has to come from updatedAt rather than from insertion.
  * @param {Array<object>} rows - summaries; updatedAt decides the order.
@@ -87,14 +75,23 @@ function ago(hours) {
 /** The header's "loaded / total" readout of the mounted window. */
 function headerCount() {
   const host = body.children[body.children.length - 1]
-  return host.children[0].children[0].children[1].textContent
+  const panel = host.children[0]
+  const header = panel.children.find((node) => node.getAttribute && node.getAttribute('data-role') === 'header') || panel.children[0]
+  const count = header.children.find((node) => node.getAttribute && node.getAttribute('data-role') === 'count')
+  return count ? count.textContent : header.children[1].textContent
+}
+
+/** The mounted window's list element, or null when no window is open. */
+function listContainer() {
+  const host = body.children[body.children.length - 1]
+  if (!host || !host.children[0]) return null
+  const panel = host.children[0]
+  return panel.children.find((node) => node.getAttribute && node.getAttribute('data-role') === 'list') || panel.children[1] || null
 }
 
 /** Everything the mounted window's list holds, rows and block headings alike. */
 function listNodes() {
-  const host = body.children[body.children.length - 1]
-  if (!host || !host.children[0]) return []
-  const list = host.children[0].children[1]
+  const list = listContainer()
   return list ? list.children : []
 }
 
@@ -117,10 +114,32 @@ function rowNodes() {
 function sectionHeaders() {
   return listNodes()
     .filter((node) => node.__attrs['data-session-id'] === undefined)
-    .map((node) => ({
-      name: node.children[0] ? String(node.children[0].textContent) : '',
-      count: node.children[1] ? String(node.children[1].textContent) : null,
-    }))
+    .map((node) => {
+      const named = findRoleNode(node, 'section-name')
+      const info = findRoleNode(node, 'section-info')
+      const countNode = findRoleNode(node, 'section-count')
+      return {
+        name: named ? String(named.textContent) : node.children[0] ? String(node.children[0].textContent) : '',
+        count: countNode
+          ? String(countNode.textContent)
+          : info
+            ? String(info.textContent)
+            : node.children[1]
+              ? String(node.children[1].textContent)
+              : null,
+      }
+    })
+}
+
+/** First node under a root carrying one data-role, or null. */
+function findRoleNode(root, role) {
+  if (!root) return null
+  if (root.getAttribute && root.getAttribute('data-role') === role) return root
+  for (const child of root.children || []) {
+    const found = findRoleNode(child, role)
+    if (found) return found
+  }
+  return null
 }
 
 /** The heading texts of the mounted window, in order. */
@@ -162,12 +181,13 @@ const HERE_COLOR = '#c4b5fd'
 
 /** Is this cell the "you are here" chip rather than a state chip? */
 function isHereChip(cell) {
-  return String(cell.style.color || '') === HERE_COLOR
+  const color = String(cell.style.color || '')
+  return color === HERE_COLOR || color.indexOf('--dsw-alias-state-done-primary') >= 0
 }
 
 /** The "you are here" chip of one row, or null when the row carries none. */
 function hereChip(row) {
-  return row.children.find(isHereChip) ?? null
+  return findRoleNode(row, 'here') ?? row.children.find(isHereChip) ?? null
 }
 
 /**
@@ -187,52 +207,26 @@ function stateChip(row) {
   )
 }
 
-/** The three stage words, in the order the control lays them out. */
-const STAGE_KEYS = ['phaseDiscuss', 'phaseCode', 'phaseCheck']
-
-/**
- * The stage control of one row, or null when the row carries none.
- *
- * Found by holding the whole vocabulary: every row lays out all three stage
- * words, so a cell whose three children are exactly those words is the stage
- * control and nothing else on the row can be mistaken for it.
- * @param {object} row - a rendered row.
- * @returns {object|null} the stage control.
- */
-function stageBox(row) {
-  const words = STAGE_KEYS.map((key) => expectedLabel(key))
-  return (
-    row.children.find(
-      (cell) =>
-        cell.children &&
-        cell.children.length === words.length &&
-        words.every((word, i) => String(cell.children[i].textContent || '') === word)
-    ) ?? null
-  )
-}
-
-/** One stage word of one row, or null when the row carries no control. */
-function stageWord(row, key) {
-  const box = stageBox(row)
-  if (!box) return null
-  const at = STAGE_KEYS.indexOf(key)
-  return at < 0 ? null : box.children[at]
+/** The tag button of one row, or null when the row carries none. */
+function tagButton(row) {
+  return findRoleNode(row, 'row-tags')
 }
 
 /**
- * Which stage one row is showing as marked, as a dictionary key, or ''.
- *
- * Read off the weight rather than the colour: the lit word is the heavier one,
- * which is the same fact the eye picks up, and it keeps the assertion about
- * "which stage is marked" separate from any particular palette.
+ * The tag names one row shows on its tag button.
  * @param {object} row - a rendered row.
- * @returns {string} the marked stage's dictionary key, or '' when none is.
+ * @returns {Array<string>} the chip labels, in order.
  */
-function markedStage(row) {
-  const box = stageBox(row)
-  if (!box) return ''
-  const at = box.children.findIndex((word) => String(word.style.fontWeight || '') === '600')
-  return at < 0 ? '' : STAGE_KEYS[at]
+function rowTagNames(row) {
+  const button = tagButton(row)
+  if (!button) return []
+  const out = []
+  for (const child of button.children || []) {
+    if (child.getAttribute && child.getAttribute('data-role') === 'row-tag') {
+      out.push(String(child.textContent || ''))
+    }
+  }
+  return out
 }
 
 /**
@@ -302,7 +296,9 @@ function pressIn(box, key) {
 /** The footer hint line of the mounted window. */
 function footerText() {
   const host = body.children[body.children.length - 1]
-  return host.children[0].children[2].textContent
+  const panel = host.children[0]
+  const footer = panel.children.find((node) => node.getAttribute && node.getAttribute('data-role') === 'footer')
+  return footer ? footer.textContent : panel.children[panel.children.length - 1].textContent
 }
 
 /** The ids the task window is showing, in order. */
@@ -524,7 +520,10 @@ function modelPickRowText() {
 
 /** Which picker row is marked selected, or -1. */
 function modelPickSelected() {
-  return modelPickRows().findIndex((row) => row.style.background === 'rgba(255, 255, 255, 0.14)')
+  return modelPickRows().findIndex((row) => {
+    const background = String(row.style.background || '')
+    return background === 'rgba(255, 255, 255, 0.14)' || background.indexOf('--dsw-alias-interactive-bg-active') >= 0
+  })
 }
 
 /** The picker's footer line, or null when it is not up. */
@@ -1116,20 +1115,29 @@ function elapsedLabel(minutes) {
 }
 
 /**
- * The text of a state chip that carries a clock: the state, then the duration.
- * @param {string} key - the state's dictionary key.
+ * The time cell of one row, or null when the row carries none.
+ * @param {object} row - a rendered row.
+ * @returns {string|null} the painted relative time or running duration.
+ */
+function metaText(row) {
+  const hit = row.children.find((c) => c.style.opacity === '0.5')
+  return hit ? hit.textContent : null
+}
+
+/**
+ * How the time column writes a running turn's duration.
  * @param {number} minutes - whole minutes elapsed.
  * @returns {string} the label the plugin should have painted.
  */
-function liveChip(key, minutes) {
-  return expectedLabel(key) + ' · ' + elapsedLabel(minutes)
+function elapsedCell(minutes) {
+  return expectedLabel('elapsedFor') + ' ' + elapsedLabel(minutes)
 }
 
 /** The turn counts painted in the mounted window, row by row. */
 function renderedTurns() {
   return rowNodes().map((row) => {
     const hit = row.children.find((c) => c.style.opacity === '0.38')
-    return hit ? hit.textContent : null
+    return hit && hit.textContent ? hit.textContent : null
   })
 }
 
@@ -1211,4 +1219,4 @@ function enterFromBoard(id) {
   currentBinding.open(id)
 }
 
-export { armDoubleEnter, renderSendHint, sendHintText, renderComposerTitle, seed, HOUR, ago, headerCount, listNodes, rowNodes, sectionHeaders, sectionNames, moreHeadingNode, clickMore, HERE_COLOR, isHereChip, hereChip, stateChip, STAGE_KEYS, stageBox, stageWord, markedStage, folderPrefix, nameText, rightTracks, statusTrack, renameBox, typeIn, pressIn, footerText, renderedRowIds, toastText, toastNode, toastHost, seedVisible, CATALOG, FAVORITES, useFavorites, submittedRoutes, modelPickPanel, modelPickRows, modelPickCell, modelPickNames, modelPickRowIsHere, modelPickLevelChips, modelPickLanded, modelPickLevelNames, modelPickLevelOn, modelPickRowText, modelPickSelected, modelPickFooter, todayAt, boardPanel, boardBody, boardStage, boardBlocks, boardBlock, cardsIn, boardCardIds, looseCards, boardHeading, boardDoc, handoffQueues, recordTyping, boardSeat, blockHead, goalMenuMark, openGoalMenu, pressForDrag, dragTo, writeCardButton, noteLines, tapMark, ideaFocusHost, ideaFocusSheet, ideaFocusField, ideaFocusMark, ideaFocusOpen, writeIdea, openIdeaFocusOn, closeIdeaSheet, cancelIdeaSheet, tidyButton, doneBinList, finishedCard, boardWithFinishedCard, cardStateWords, cardOf, dragOnto, historyButton, fileANote, seedCurrent, openBoardCard, boardCard, cardNoteBox, cardNoteLine, cardNotePin, cardsUnder, writeCardNote, fileThought, placeChoice, renderedStatuses, elapsedLabel, liveChip, renderedTurns, boardKey, drawnColumns, journalLines, arriveInputRow, enterFromBoard }
+export { armDoubleEnter, renderSendHint, sendHintText, seed, HOUR, ago, headerCount, listContainer, listNodes, rowNodes, sectionHeaders, sectionNames, moreHeadingNode, clickMore, HERE_COLOR, isHereChip, hereChip, stateChip, tagButton, rowTagNames, folderPrefix, nameText, rightTracks, statusTrack, renameBox, typeIn, pressIn, footerText, renderedRowIds, toastText, toastNode, toastHost, seedVisible, CATALOG, FAVORITES, useFavorites, submittedRoutes, modelPickPanel, modelPickRows, modelPickCell, modelPickNames, modelPickRowIsHere, modelPickLevelChips, modelPickLanded, modelPickLevelNames, modelPickLevelOn, modelPickRowText, modelPickSelected, modelPickFooter, todayAt, boardPanel, boardBody, boardStage, boardBlocks, boardBlock, cardsIn, boardCardIds, looseCards, boardHeading, boardDoc, handoffQueues, recordTyping, boardSeat, blockHead, goalMenuMark, openGoalMenu, pressForDrag, dragTo, writeCardButton, noteLines, tapMark, ideaFocusHost, ideaFocusSheet, ideaFocusField, ideaFocusMark, ideaFocusOpen, writeIdea, openIdeaFocusOn, closeIdeaSheet, cancelIdeaSheet, tidyButton, doneBinList, finishedCard, boardWithFinishedCard, cardStateWords, cardOf, dragOnto, historyButton, fileANote, seedCurrent, openBoardCard, boardCard, cardNoteBox, cardNoteLine, cardNotePin, cardsUnder, writeCardNote, fileThought, placeChoice, renderedStatuses, elapsedLabel, metaText, elapsedCell, renderedTurns, boardKey, drawnColumns, journalLines, arriveInputRow, enterFromBoard }

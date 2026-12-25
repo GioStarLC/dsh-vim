@@ -14,6 +14,8 @@ import './selftest/task-window.mjs'
 import './selftest/board.mjs'
 import './selftest/board-press.mjs'
 import './selftest/lifecycle.mjs'
+import './selftest/context-bar.mjs'
+import './selftest/recent-docs.mjs'
 import './selftest/history.mjs'
 import './selftest/entry.mjs'
 

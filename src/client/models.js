@@ -9,12 +9,91 @@ function isCurrentEntry(entry, here) {
 }
 
 /**
+ * Whether two selections name the same model at the same level.
+ * @param {object|null|undefined} a - one selection.
+ * @param {object|null|undefined} b - the other selection.
+ * @returns {boolean} whether they are the same choice.
+ */
+function sameModelSelection(a, b) {
+  if (!a || !b) return false
+  return a.provider === b.provider && a.model === b.model &&
+    (a.reasoningEffort || undefined) === (b.reasoningEffort || undefined)
+}
+
+/**
+ * Remember one w-key choice as the default a new conversation starts on.
+ *
+ * The chosen model and level are kept with the plugin's own settings so a
+ * conversation created here can be put on them even when the host's default
+ * still points somewhere else.
+ * @param {object} selection - `{provider, model, reasoningEffort?}`.
+ * @returns {void}
+ */
+function rememberModelSelection(selection) {
+  if (!selection || !selection.provider || !selection.model) return
+  if (sameModelSelection(settings.newSessionModel, selection)) return
+  applyPatch({ newSessionModel: selection })
+}
+
+/**
+ * Put one just-created conversation on the remembered default selection.
+ *
+ * Nothing is submitted when the conversation is already on it, which is the
+ * ordinary case when the host applies its own default. A refusal leaves the
+ * conversation where the host put it; creating it was the request, the model
+ * was the preference.
+ * @param {string} sessionId - the conversation just created.
+ * @returns {Promise<boolean>} whether the selection is in effect.
+ */
+function applyNewSessionDefault(sessionId) {
+  var saved = settings.newSessionModel
+  if (!saved || !saved.provider || !saved.model) return Promise.resolve(false)
+  var directories = modelDirectories()
+  if (!directories || typeof directories.directoryFor !== 'function') return Promise.resolve(false)
+  var directory = null
+  try {
+    directory = directories.directoryFor(sessionId)
+  } catch (error) {
+    return Promise.resolve(false)
+  }
+  if (!directory || !directory.store || typeof directory.store.getSnapshot !== 'function') {
+    return Promise.resolve(false)
+  }
+  var load = typeof directory.load === 'function'
+    ? Promise.resolve().then(function () { return directory.load() })
+    : Promise.resolve(null)
+  return load.then(
+    function () { return settleNewSessionDefault(directory, saved) },
+    function () { return settleNewSessionDefault(directory, saved) }
+  ).catch(function () {
+    return false
+  })
+}
+
+/**
+ * Submit the remembered selection onto a conversation whose own selection
+ * differs from it.
+ * @param {object} directory - the conversation's shared model directory.
+ * @param {object} saved - the remembered selection.
+ * @returns {Promise<boolean>} whether the selection is in effect.
+ */
+function settleNewSessionDefault(directory, saved) {
+  var snapshot = directory.store.getSnapshot() || {}
+  var current = snapshot.pending || snapshot.current
+  if (sameModelSelection(current, saved)) return Promise.resolve(true)
+  return switchModel(directory, saved, saved.reasoningEffort).then(function () {
+    return true
+  })
+}
+
+/**
  * The model catalog and the reasoning level of the conversation on screen:
  * what models the host offers, which levels each publishes, and the two
  * level actions (cycle and step) that write through the session directory.
  */
+import { EFFORT_COMMIT_MS } from './constants.js'
 import { failureText, refusal } from './errors.js'
-import { sanitizeFavorites, settings } from './preferences.js'
+import { applyPatch, sanitizeFavorites, settings } from './preferences.js'
 import { currentSession, serviceOf, taskCtx, taskServices } from './sessions.js'
 import { paletteText } from './strings.js'
 import { showToast } from './toast.js'
@@ -150,6 +229,10 @@ function rowSubmitLevel(entry, here) {
  * still in flight, so holding the key walks the levels instead of re-sending
  * one target. A press has to be answered either way, so every way out says
  * something.
+ *
+ * The press is answered before anything is written (see `queueEffort`): a
+ * write costs the host a full catalog reload, and a burst of presses has to
+ * cost it one reload rather than one each.
  * @returns {void}
  */
 function cycleEffort() {
@@ -178,52 +261,137 @@ function cycleEffort() {
     showToast(paletteText('effortUnsupported'))
     return
   }
-  stepEffort(directory)
+  queueEffort(directory)
 }
 
 /**
- * Read the levels off one session directory and submit the next one.
+ * The level this plugin has asked for and the host has not applied yet.
+ *
+ * A press is answered at once — the notice names the level the burst is on —
+ * but the write waits for the presses to stop, because every write makes the
+ * host reload its whole model catalog, and that reload is the seconds the
+ * reader sees. `from` is the level `level` was asked away from: while the
+ * host still reports `from`, this ask is the truth, because the level it
+ * reports is the one already left behind.
+ *
+ * One entry per session directory, because a burst on one conversation must
+ * not be dropped when the reader moves to another before it is written.
+ */
+var asks = new WeakMap()
+
+/**
+ * Answer one press at once, and write the level it moved to once the presses
+ * stop.
+ *
+ * The catalogue and its levels are read synchronously, so the notice names the
+ * level before the host is asked for anything, and a second press inside the
+ * window steps from the level the first one moved to rather than from the one
+ * the host still reports. Only a press that lands before the reasoning
+ * metadata has ever arrived loads it, and that load is the one thing here
+ * that waits.
  * @param {object} directory - the session's shared model directory.
+ * @param {boolean} [retried] - whether the metadata was already loaded once.
  * @returns {void}
  */
-function stepEffort(directory) {
-  Promise.resolve()
-    .then(function () {
-      // Cheap when the catalog is already loaded, and it is what fills the
-      // per-model reasoning metadata when it is not.
-      return typeof directory.load === 'function' ? directory.load() : null
-    })
-    .then(function () {
-      var snapshot = directory.store.getSnapshot() || {}
-      var selection = snapshot.pending || snapshot.current
-      if (!selection) throw refusal(paletteText('effortNoModel'))
-      var reasoning =
-        directory.catalog && typeof directory.catalog.reasoningFor === 'function'
-          ? directory.catalog.reasoningFor(selection)
-          : undefined
-      var levels = effortLevels(reasoning)
-      if (!levels.length) throw refusal(paletteText('effortNone'))
-      var at = levelIndex(levels, currentLevelId(directory, selection))
-      var to = (at + 1) % levels.length
-      var next = levels[to]
-      return Promise.resolve(
-        directory.select({
-          provider: selection.provider,
-          model: selection.model,
-          reasoningEffort: next.id,
-        })
-      ).then(function (result) {
-        if (result && result.ok === false) throw new Error(failureText(result))
-        showToast(paletteText('effort') + ' ' + next.name + '  ' + (to + 1) + '/' + levels.length)
-      })
+function queueEffort(directory, retried) {
+  var snapshot = directory.store.getSnapshot() || {}
+  var selection = snapshot.pending || snapshot.current
+  if (!selection) {
+    showToast(paletteText('effortNoModel'))
+    return
+  }
+  var reasoning =
+    directory.catalog && typeof directory.catalog.reasoningFor === 'function'
+      ? directory.catalog.reasoningFor(selection)
+      : undefined
+  var levels = effortLevels(reasoning)
+  if (!levels.length) {
+    if (!retried && typeof directory.load === 'function') {
+      directory.load().then(
+        function () {
+          queueEffort(directory, true)
+        },
+        function (error) {
+          showToast(paletteText('effortFailed') + ': ' + failureText(error))
+        }
+      )
+      return
+    }
+    showToast(paletteText('effortNone'))
+    return
+  }
+  var here = currentLevelId(directory, selection)
+  var key = selection.provider + '/' + selection.model
+  var asked = asks.get(directory)
+  var at = levelIndex(levels, here)
+  if (asked && asked.key === key && asked.from === here) {
+    at = levelIndex(levels, asked.level)
+  }
+  var to = (at + 1) % levels.length
+  var next = levels[to]
+  if (asked && asked.timer) window.clearTimeout(asked.timer)
+  var job = {
+    key: key,
+    from: here,
+    level: next.id,
+    submit: { provider: selection.provider, model: selection.model, reasoningEffort: next.id },
+    timer: window.setTimeout(
+      function () {
+        commitEffort(directory)
+      },
+      EFFORT_COMMIT_MS
+    ),
+  }
+  asks.set(directory, job)
+  showToast(paletteText('effort') + ' ' + next.name + '  ' + (to + 1) + '/' + levels.length)
+}
+
+/**
+ * Write the level one conversation's burst ended on.
+ *
+ * The call is made before this function returns, so anything dispatched after
+ * it — a send chief among them — leaves on the same connection in this order.
+ * @param {object} directory - the session's shared model directory.
+ * @returns {Promise<void>} settles when the host has answered.
+ */
+function commitEffort(directory) {
+  var job = asks.get(directory)
+  if (!job) return Promise.resolve()
+  if (job.timer) {
+    window.clearTimeout(job.timer)
+    job.timer = 0
+  }
+  var submit = job.submit
+  if (!submit) return Promise.resolve()
+  job.submit = null
+  return Promise.resolve(directory.select(submit))
+    .then(function (result) {
+      if (result && result.ok === false) throw new Error(failureText(result))
+      rememberModelSelection(submit)
     })
     .catch(function (error) {
+      // Nothing landed, so the next press starts from what the host still
+      // reports rather than from a level that was never applied.
+      if (asks.get(directory) === job) asks.delete(directory)
       showToast(
         error && error.explainsItself
           ? String(error.message)
           : paletteText('effortFailed') + ': ' + failureText(error)
       )
     })
+}
+
+/**
+ * Write a level this key has already shown, now, because the message it was
+ * chosen for is about to leave.
+ * @returns {Promise<void>} settles when the host has answered.
+ */
+function flushEffort() {
+  var resolved = modelDirectoryOfCurrent()
+  if (!resolved.ok) return Promise.resolve()
+  var job = asks.get(resolved.directory)
+  if (!job || !job.submit) return Promise.resolve()
+  return commitEffort(resolved.directory)
 }
 
 /**
@@ -378,18 +546,57 @@ function readModelList(directory) {
  *   catalog groups they were read from.
  */
 function readNewSessionModelList() {
+  if (settings.newSessionModel) {
+    return catalogGroups().then(function (result) {
+      if (!result.ok) {
+        var resolvedSaved = modelDirectoryOfCurrent()
+        if (resolvedSaved.ok) return readModelList(resolvedSaved.directory)
+        throw refusal(paletteText('modelUnsupported'))
+      }
+      return catalogNewSessionList(result.groups)
+    })
+  }
   var resolved = modelDirectoryOfCurrent()
   if (resolved.ok) return readModelList(resolved.directory)
   return catalogGroups().then(function (result) {
     if (!result.ok) throw refusal(paletteText('modelUnsupported'))
+    return catalogNewSessionList(result.groups)
+  })
+}
+
+/**
+ * The sheet's rows read off the catalog alone, starting on the remembered
+ * new-conversation default when that model is still on offer.
+ * @param {Array} groups - provider groups from the host.
+ * @returns {{entries: Array, selection: object, level: (string|undefined), chosen: (string|undefined), groups: Array}} the rows and starting point.
+ */
+function catalogNewSessionList(groups) {
+  var entries = modelEntries(groups, settings.favorites)
+  var saved = settings.newSessionModel
+  var at = saved ? modelIndex(entries, saved.provider, saved.model) : -1
+  if (at < 0) {
     return {
-      entries: modelEntries(result.groups, settings.favorites),
+      entries: entries,
       selection: {},
       level: undefined,
       chosen: undefined,
-      groups: result.groups,
+      groups: groups,
     }
-  })
+  }
+  var entry = entries[at]
+  var selection = { provider: saved.provider, model: saved.model }
+  var chosen = undefined
+  if (saved.reasoningEffort !== undefined && levelIndex(entry.levels, saved.reasoningEffort) >= 0) {
+    selection.reasoningEffort = saved.reasoningEffort
+    chosen = saved.reasoningEffort
+  }
+  return {
+    entries: entries,
+    selection: selection,
+    level: chosen !== undefined ? chosen : entry.defaultLevel,
+    chosen: chosen,
+    groups: groups,
+  }
 }
 
 /**
@@ -495,4 +702,4 @@ function groupsOf(value) {
 }
 
 
-export { catalogGroups, isCurrentEntry, modelDirectories, effortLevels, levelIndex, currentLevelId, cycleEffort, rowMarkedLevel, rowSubmitLevel, offeredModels, modelEntries, modelIndex, modelDirectoryOfCurrent, readModelList, readNewSessionModelList, levelName, switchModel }
+export { catalogGroups, isCurrentEntry, sameModelSelection, rememberModelSelection, applyNewSessionDefault, modelDirectories, effortLevels, levelIndex, currentLevelId, cycleEffort, flushEffort, rowMarkedLevel, rowSubmitLevel, offeredModels, modelEntries, modelIndex, modelDirectoryOfCurrent, readModelList, readNewSessionModelList, levelName, switchModel }

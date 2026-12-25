@@ -1,21 +1,23 @@
 import assert from 'node:assert/strict'
-import { composer, body, editor, shellFocus, flush, press, fakeWindow, fakeDocument, MODEL, REASONING, keydown, tap, expectedLabel, check, checkAsync, step } from './harness.mjs'
+import { settled, composer, body, editor, shellFocus, flush, press, fakeWindow, fakeDocument, MODEL, REASONING, keydown, tap, expectedLabel, check, checkAsync, step } from './harness.mjs'
 import { seed, renameBox, toastText, toastHost, seedVisible } from './helpers.mjs'
 
-checkAsync('the reasoning key steps the level and leaves the model alone', async () => {
+checkAsync('the reasoning key answers at once and writes the next level', async () => {
   seedVisible()
   MODEL.publish({ provider: 'deepseek', model: 'deepseek-reasoner', reasoningEffort: 'low' }, REASONING)
   assert.equal(tap('q'), true, 'q belongs to the plugin on this page')
   await flush()
-  assert.deepEqual(
-    MODEL.calls,
-    [{ provider: 'deepseek', model: 'deepseek-reasoner', reasoningEffort: 'medium' }],
-    'the next level, on the same provider and model'
-  )
+  assert.deepEqual(MODEL.calls, [], 'the notice does not wait for the host')
   assert.equal(
     toastText(),
     expectedLabel('effort') + ' 中  2/3',
     'the notice names the level and where it sits, so a press can be read back'
+  )
+  await settled()
+  assert.deepEqual(
+    MODEL.calls,
+    [{ provider: 'deepseek', model: 'deepseek-reasoner', reasoningEffort: 'medium' }],
+    'the next level, on the same provider and model'
   )
 })
 
@@ -24,7 +26,7 @@ checkAsync('the reasoning key walks the levels and wraps around', async () => {
   MODEL.publish({ provider: 'deepseek', model: 'deepseek-reasoner', reasoningEffort: 'low' }, REASONING)
   for (let i = 0; i < 4; i++) {
     tap('q')
-    await flush()
+    await settled()
   }
   assert.deepEqual(
     MODEL.calls.map((call) => call.reasoningEffort),
@@ -40,18 +42,60 @@ checkAsync('the reasoning key walks the levels and wraps around', async () => {
   }
 })
 
+checkAsync('a burst of presses writes once, and it writes the last level', async () => {
+  seedVisible()
+  MODEL.publish({ provider: 'deepseek', model: 'deepseek-reasoner', reasoningEffort: 'low' }, REASONING)
+  tap('q')
+  tap('q')
+  tap('q')
+  await flush()
+  assert.deepEqual(MODEL.calls, [], 'nothing is written while the presses are still coming')
+  assert.equal(
+    toastText(),
+    expectedLabel('effort') + ' 低  1/3',
+    'every press is answered, and three steps from low wrap back round to it'
+  )
+  await settled()
+  assert.deepEqual(
+    MODEL.calls.map((call) => call.reasoningEffort),
+    ['low'],
+    'one write for the burst, landing on the level the notice last named'
+  )
+})
+
+checkAsync('a send writes the level it has not written yet', async () => {
+  seedVisible()
+  MODEL.publish({ provider: 'deepseek', model: 'deepseek-reasoner', reasoningEffort: 'low' }, REASONING)
+  tap('q')
+  await flush()
+  assert.deepEqual(MODEL.calls, [], 'the burst is still waiting for the presses to stop')
+  tap('enter', { target: editor, ctrlKey: true })
+  await flush()
+  assert.deepEqual(
+    MODEL.calls.map((call) => call.reasoningEffort),
+    ['medium'],
+    'the message leaves on the level the notice named, not on the one behind it'
+  )
+})
+
 checkAsync('a press while a submit is in flight still steps forward', async () => {
   seedVisible()
   MODEL.publish({ provider: 'deepseek', model: 'deepseek-reasoner', reasoningEffort: 'low' }, REASONING)
   MODEL.hold = true
   tap('q')
-  await flush()
+  await settled()
   tap('q')
   await flush()
+  assert.equal(
+    toastText(),
+    expectedLabel('effort') + ' 高  3/3',
+    'the notice steps from the level already asked for, not from the one the host still reports'
+  )
+  await settled()
   assert.deepEqual(
     MODEL.calls.map((call) => call.reasoningEffort),
     ['medium', 'high'],
-    'the pending selection answers the next press, so holding the key walks the levels'
+    'the pending selection answers a press that lands while the first is in flight'
   )
   MODEL.settle()
   await flush()
@@ -66,6 +110,8 @@ checkAsync('the level in effect falls back to the model default', async () => {
   MODEL.publish({ provider: 'deepseek', model: 'deepseek-reasoner' }, REASONING)
   tap('q')
   await flush()
+  assert.deepEqual(MODEL.calls, [], 'the press is answered before the host is asked')
+  await settled()
   assert.deepEqual(MODEL.calls.map((call) => call.reasoningEffort), ['high'], 'medium is the default, high is next')
 })
 
@@ -75,6 +121,7 @@ checkAsync('a model with no levels says so instead of guessing', async () => {
   // which is what the directory reports as `undefined`.
   MODEL.publish({ provider: 'deepseek', model: 'deepseek-chat' })
   tap('q')
+  await flush()
   await flush()
   assert.deepEqual(MODEL.calls, [], 'nothing may be submitted without levels to submit')
   assert.equal(toastText(), expectedLabel('effortNone'), 'and the press is answered all the same')
@@ -86,6 +133,7 @@ checkAsync('a rejected selection keeps its reason on screen', async () => {
   MODEL.results.push({ ok: false, error: { code: 'busy', message: 'another writer holds this session' } })
   tap('q')
   await flush()
+  await settled()
   assert.equal(MODEL.calls.length, 1, 'the attempt was made')
   assert.equal(
     toastText(),

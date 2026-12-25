@@ -3,7 +3,7 @@
  * resolves once, the conversation pool, the shell's status entry, and the
  * workspace a conversation belongs to. Nothing here draws or paints.
  */
-import { BOARD_INBOX, PENDING_LABELS } from './constants.js'
+import { BOARD_INBOX, PENDING_LABELS, SESSION_ORDER_KEY } from './constants.js'
 import { paletteText } from './strings.js'
 import { state } from './scroll.js'
 
@@ -20,9 +20,12 @@ export function setTaskContext(ctx) {
 }
 
 /**
- * One host service, however this context publishes it. These two are read
- * with `ctx.get` on purpose rather than declared in `inject`: a host
- * without them must lose the task window only, never the scrolling engine.
+ * One host service, however this context publishes it. These are read with
+ * `ctx.get` on purpose rather than declared in `inject`: a host without
+ * them must lose the task window only, never the scrolling engine. The
+ * status sub-service `uiSession.sessionStatus` is the one exception —
+ * Cordis refuses a dotted name without an `inject` entry, so it is
+ * declared in index.js and is a hard dependency of the plugin.
  * @param {object} ctx - client root context.
  * @param {string} name - service name.
  * @returns {object|null} the service, or null when it is absent.
@@ -36,6 +39,41 @@ function serviceOf(ctx, name) {
     /* unknown service name */
   }
   return ctx[name] || null
+}
+
+/**
+ * Ask the host to read one conversation's current projections without
+ * activating or connecting it.
+ *
+ * The host serves this from its passive observation read, which never opens
+ * a session scope. The signal cancels the read, so a window that closes (or
+ * a switch away) stops the host's work instead of letting it pile up.
+ * @param {string} id - session id.
+ * @param {AbortSignal} [signal] - cancels the read.
+ * @returns {Promise<object|null>|null} the projection values, null when the
+ *   session has none, or null when the host offers no reader.
+ */
+function readSessionProjections(id, signal) {
+  var service = serviceOf(taskCtx, 'remote.session')
+  if (!service || typeof service.projections !== 'function') {
+    var remote = serviceOf(taskCtx, 'remote')
+    service = remote && remote.session && typeof remote.session.projections === 'function'
+      ? remote.session
+      : null
+  }
+  if (!service) return null
+  var pending
+  try {
+    pending = service.projections({ sessionId: id }, signal)
+  } catch (error) {
+    return Promise.resolve(null)
+  }
+  return Promise.resolve(pending).then(function (result) {
+    if (!result || result.ok !== true || !result.value) return null
+    return result.value.values || null
+  }, function () {
+    return null
+  })
 }
 
 /**
@@ -61,6 +99,7 @@ function taskServices() {
         nav: nav,
         controller: sessions,
         workspaces: registry && typeof registry.getSnapshot === 'function' ? registry : null,
+        workspaceService: workspaces || null,
         status: (uiSession && uiSession.sessionStatus) || null,
       }
     } else if (state.debug) {
@@ -92,18 +131,32 @@ function statusFor(id) {
  * the status badge needs, so both read it here.
  * @returns {object|null} the catalogue row, or null when nothing is open.
  */
+/** Memo of the current on-screen row, keyed by the catalogue's own id map. */
+var currentMemo = { byId: null, row: null }
+
 function currentSession() {
   var services = taskServices()
   if (!services) return null
   var list = services.list.getSnapshot()
   var byId = list && list.byId
   if (!byId) return null
+  if (byId === currentMemo.byId) {
+    var cached = currentMemo.row
+    if (!cached) return null
+    if (cached.retainedBy && (cached.retainedBy.mainView || 0) > 0) return cached
+  }
+  var found = null
   for (var id in byId) {
     if (!Object.prototype.hasOwnProperty.call(byId, id)) continue
     var row = byId[id]
-    if (row && row.retainedBy && (row.retainedBy.mainView || 0) > 0) return row
+    if (row && row.retainedBy && (row.retainedBy.mainView || 0) > 0) {
+      found = row
+      break
+    }
   }
-  return null
+  currentMemo.byId = byId
+  currentMemo.row = found
+  return found
 }
 
 /**
@@ -153,19 +206,45 @@ function entryRunning(id) {
  * @param {object} summary - session summary.
  * @returns {{key: string, text: string}|null} the label, or null when idle.
  */
+/** Last status label per conversation, keyed by the entry object it came from. */
+var statusMemo = Object.create(null)
+
 function statusOf(summary) {
   var status = statusFor(summary.id)
+  var running = !!summary.running
+  var hasStatus = !!status
+  var pendingKind = hasStatus && status.pendingInteraction ? status.pendingInteraction.kind : ''
+  var rawRunning = hasStatus ? status.running : undefined
+  var unread = hasStatus ? !!status.completionUnread : false
+  var cached = statusMemo[summary.id]
+  if (cached && cached.running === running && cached.hasStatus === hasStatus
+    && cached.pendingKind === pendingKind && cached.rawRunning === rawRunning
+    && cached.unread === unread) {
+    return cached.value
+  }
+  var value = null
   if (!status) {
-    return summary.running ? { key: 'running', text: paletteText('statusRunning') } : null
+    if (summary.running) value = { key: 'running', text: paletteText('statusRunning') }
+  } else {
+    var kind = status.pendingInteraction && status.pendingInteraction.kind
+    if (kind) {
+      value = { key: 'pending', text: paletteText(PENDING_LABELS[kind] || 'statusWaiting') }
+    } else {
+      var live = status.running === undefined ? summary.running : status.running
+      if (live) value = { key: 'running', text: paletteText('statusRunning') }
+      else if (status.completionUnread) value = { key: 'done', text: paletteText('statusDone') }
+    }
   }
-  var kind = status.pendingInteraction && status.pendingInteraction.kind
-  if (kind) {
-    return { key: 'pending', text: paletteText(PENDING_LABELS[kind] || 'statusWaiting') }
+  statusMemo[summary.id] = {
+    running: running,
+    hasStatus: hasStatus,
+    pendingKind: pendingKind,
+    rawRunning: rawRunning,
+    unread: unread,
+    entry: status,
+    value: value,
   }
-  var running = status.running === undefined ? summary.running : status.running
-  if (running) return { key: 'running', text: paletteText('statusRunning') }
-  if (status.completionUnread) return { key: 'done', text: paletteText('statusDone') }
-  return null
+  return value
 }
 
 /**
@@ -185,12 +264,10 @@ function statusIsLive(status) {
  * are not conversations, empty provisional slots have nothing to switch
  * back to, and archived sessions were put away on purpose.
  *
- * The order is plain recency, with the id as a deterministic tie-break. It
- * used to be grouped by folder, folder blocks in the registry's own order —
- * that made the folder the unit the reader navigated in, and it meant a busy
- * folder could push a quiet one off the list entirely. The folder is a
- * label on a row now (see `namesOwnFolder`), not a container, so there is
- * nothing here to group.
+ * The order is plain recency, with the id as a deterministic tie-break. This
+ * is the source order only; the task window's workspace layout puts the pool
+ * into fixed workspace groups and a fixed order after this (see
+ * `workspaceGroups`), while the recency fallback uses this order directly.
  *
  * Nothing is ever moved for being the conversation on screen: a list that
  * reshuffles itself when you switch is a list whose positions cannot be
@@ -203,6 +280,9 @@ function statusIsLive(status) {
  *   otherwise be the one door the board itself could not draw.
  * @returns {Array<object>} session summaries, newest first.
  */
+/** Memo of the sorted conversation pool, keyed by the sources it was built from. */
+var poolMemo = { byId: null, ids: null, archive: null, keepBlank: false, pool: null }
+
 function conversationPool(keepBlank) {
   var services = taskServices()
   if (!services) return []
@@ -212,18 +292,25 @@ function conversationPool(keepBlank) {
   var ids = snapshot.ids && snapshot.ids.length ? snapshot.ids : Object.keys(byId)
 
   var archive = null
+  var archiveIds = null
   if (services.workspaces) {
     try {
       var registry = services.workspaces.getSnapshot()
       if (registry && registry.archivedSessionIds) {
+        archiveIds = registry.archivedSessionIds
         archive = {}
-        for (var k = 0; k < registry.archivedSessionIds.length; k++) {
-          archive[registry.archivedSessionIds[k]] = true
+        for (var k = 0; k < archiveIds.length; k++) {
+          archive[archiveIds[k]] = true
         }
       }
     } catch (error) {
       console.warn('[dsh-vim] archive set unavailable', error)
     }
+  }
+  var wantBlank = !!keepBlank
+  if (poolMemo.byId === byId && poolMemo.ids === ids && poolMemo.archive === archiveIds
+    && poolMemo.keepBlank === wantBlank && poolMemo.pool) {
+    return poolMemo.pool
   }
 
   var pool = []
@@ -236,6 +323,11 @@ function conversationPool(keepBlank) {
     pool.push(summary)
   }
   sortByRecency(pool)
+  poolMemo.byId = byId
+  poolMemo.ids = ids
+  poolMemo.archive = archiveIds
+  poolMemo.keepBlank = wantBlank
+  poolMemo.pool = pool
   return pool
 }
 
@@ -364,5 +456,218 @@ function folderLabel(workspace) {
   return parts.length ? parts[parts.length - 1] : path
 }
 
+/**
+ * The host's workspace snapshot, or null when it is unavailable.
+ * @returns {object|null} the registry snapshot.
+ */
+function workspaceSnapshot() {
+  var services = taskServices()
+  if (!services || !services.workspaces) return null
+  try {
+    return services.workspaces.getSnapshot()
+  } catch (error) {
+    return null
+  }
+}
 
-export { serviceOf, taskServices, statusFor, currentSession, currentSessionRunning, entryRunning, conversationPool, sortByRecency, hereIndex, folderIndex, folderById, folderLabel, statusOf, statusIsLive }
+/**
+ * The conversations the host has pinned, in the host's own order.
+ * @returns {Array<string>} pinned session ids.
+ */
+function pinnedSessionIds() {
+  var snapshot = workspaceSnapshot()
+  return snapshot && Array.isArray(snapshot.pinnedSessionIds) ? snapshot.pinnedSessionIds.slice() : []
+}
+
+/**
+ * The ledger of each workspace's fixed conversation order.
+ *
+ * It only ever grows: a conversation keeps the place it was first given, so
+ * none of the feed's updatedAt changes can move it. New conversations are
+ * added at the top with the batch they arrived in, and archived ones stay in
+ * the ledger so unarchiving restores their old place.
+ * @returns {object} account key -> ordered session ids.
+ */
+/** Parsed ledger memo: one JSON.parse per stored revision, not per question. */
+var orderMemo = { raw: null, map: null }
+/** Bumped whenever the ledger is written, so derived orders know when to rebuild. */
+var orderRev = 0
+
+function orderLedger() {
+  var raw = null
+  try {
+    raw = window.localStorage.getItem(SESSION_ORDER_KEY)
+  } catch (error) {
+    raw = null
+  }
+  if (raw === orderMemo.raw && orderMemo.map) return orderMemo.map
+  if (raw !== orderMemo.raw) orderRev++
+  var parsed = null
+  if (raw) {
+    try {
+      parsed = JSON.parse(raw)
+    } catch (error) {
+      parsed = null
+    }
+  }
+  var map = Object.create(null)
+  if (parsed && typeof parsed === 'object') {
+    for (var key in parsed) {
+      if (!Object.prototype.hasOwnProperty.call(parsed, key)) continue
+      if (!Array.isArray(parsed[key])) continue
+      map[key] = parsed[key].filter(function (id) {
+        return typeof id === 'string' && id !== ''
+      })
+    }
+  }
+  orderMemo.raw = raw
+  orderMemo.map = map
+  return map
+}
+
+/** Write the order ledger back; a storage failure is not fatal. */
+function persistOrderLedger(map) {
+  var serialized = JSON.stringify(map)
+  try {
+    window.localStorage.setItem(SESSION_ORDER_KEY, serialized)
+    orderMemo.raw = serialized
+    orderMemo.map = map
+  } catch (error) {
+    orderMemo.raw = null
+    orderMemo.map = null
+    console.warn('[dsh-vim] could not persist the conversation order', error)
+  }
+}
+
+/**
+ * Put a workspace's current members into its fixed order.
+ *
+ * Known ids keep their relative places. Ids the ledger has not seen yet are
+ * appended in the order the source gives them, so a newly created
+ * conversation lands at the bottom of its workspace and never moves again. A missing
+ * member is not deleted from the ledger; it may be archived and come back.
+ * @param {string} account - workspace account key.
+ * @param {Array<string>} ids - current member ids, newest-first source order.
+ * @returns {Array<string>} the fixed order, including known absent ids.
+ */
+function fixedOrder(account, ids) {
+  var map = orderLedger()
+  var known = Array.isArray(map[account]) ? map[account] : []
+  var inLedger = Object.create(null)
+  for (var i = 0; i < known.length; i++) inLedger[known[i]] = true
+  var fresh = []
+  for (var j = 0; j < ids.length; j++) {
+    if (inLedger[ids[j]]) continue
+    inLedger[ids[j]] = true
+    fresh.push(ids[j])
+  }
+  if (!fresh.length) return known
+  map[account] = known.concat(fresh)
+  orderRev++
+  persistOrderLedger(map)
+  return map[account]
+}
+
+/**
+ * Order one workspace's rows: pinned conversations first in the host's pin
+ * order, then everything else in the fixed ledger order.
+ * @param {string} account - workspace account key.
+ * @param {Array<object>} rows - the members in source order.
+ * @param {Array<string>} pins - pinned ids in host order.
+ * @returns {Array<object>} rows in fixed display order.
+ */
+function orderWorkspaceRows(account, rows, pins) {
+  var byId = Object.create(null)
+  var ids = []
+  for (var i = 0; i < rows.length; i++) {
+    byId[rows[i].id] = rows[i]
+    ids.push(rows[i].id)
+  }
+  var member = Object.create(null)
+  for (var m = 0; m < ids.length; m++) member[ids[m]] = true
+  var pinned = Object.create(null)
+  var ordered = []
+  for (var p = 0; p < pins.length; p++) {
+    if (!member[pins[p]] || pinned[pins[p]] || !byId[pins[p]]) continue
+    pinned[pins[p]] = true
+    ordered.push(byId[pins[p]])
+  }
+  var fixed = fixedOrder(account, ids)
+  for (var f = 0; f < fixed.length; f++) {
+    var id = fixed[f]
+    if (!member[id] || pinned[id] || !byId[id]) continue
+    ordered.push(byId[id])
+  }
+  return ordered
+}
+
+/**
+ * Group the pool by workspace in the host's workspace order, each workspace
+ * holding its conversations in a fixed order.
+ *
+ * Returns null when the host publishes no workspace records at all, so a host
+ * without workspaces keeps the task window's recency-oriented fallback.
+ * @param {Array<object>} pool - visible conversations.
+ * @returns {Array<object>|null} `{key, account, label, rows}` per workspace.
+ */
+/** Memo of the grouped workspace view, keyed by what it was grouped from. */
+var groupsMemo = { pool: null, items: null, pins: null, rev: -1, groups: null }
+
+function workspaceGroups(pool) {
+  // Read the ledger first so an edit made in another window still invalidates
+  // the grouped view below.
+  orderLedger()
+  var snapshot = workspaceSnapshot()
+  var items = snapshot && Array.isArray(snapshot.items) ? snapshot.items : []
+  if (!items.length) return null
+  var pins = snapshot && Array.isArray(snapshot.pinnedSessionIds) ? snapshot.pinnedSessionIds : []
+  if (groupsMemo.pool === pool && groupsMemo.items === items && groupsMemo.pins === pins
+    && groupsMemo.rev === orderRev && groupsMemo.groups) {
+    return groupsMemo.groups
+  }
+  var byId = Object.create(null)
+  for (var i = 0; i < pool.length; i++) byId[pool[i].id] = pool[i]
+  var accounted = Object.create(null)
+  var groups = []
+  for (var w = 0; w < items.length; w++) {
+    var workspace = items[w]
+    if (!workspace) continue
+    var memberIds = Array.isArray(workspace.sessionIds) ? workspace.sessionIds : []
+    var rows = []
+    for (var s = 0; s < memberIds.length; s++) {
+      var id = memberIds[s]
+      if (!byId[id] || accounted[id]) continue
+      accounted[id] = true
+      rows.push(byId[id])
+    }
+    var workspaceId = String(workspace.workspaceId || '')
+    var account = workspaceId ? 'w:' + workspaceId : 'w:' + w
+    groups.push({
+      key: workspaceId || account,
+      account: account,
+      label: folderLabel(workspace) || workspaceId || paletteText('groupWorkspace'),
+      rows: orderWorkspaceRows(account, rows, pins),
+    })
+  }
+  var loose = []
+  for (var l = 0; l < pool.length; l++) {
+    if (!accounted[pool[l].id]) loose.push(pool[l])
+  }
+  if (loose.length) {
+    groups.push({
+      key: '',
+      account: '__ungrouped__',
+      label: paletteText('groupUngrouped'),
+      rows: orderWorkspaceRows('__ungrouped__', loose, pins),
+    })
+  }
+  groupsMemo.pool = pool
+  groupsMemo.items = items
+  groupsMemo.pins = pins
+  groupsMemo.rev = orderRev
+  groupsMemo.groups = groups
+  return groups
+}
+
+
+export { serviceOf, readSessionProjections, taskServices, statusFor, currentSession, currentSessionRunning, entryRunning, conversationPool, sortByRecency, hereIndex, folderIndex, folderById, folderLabel, pinnedSessionIds, workspaceGroups, statusOf, statusIsLive }

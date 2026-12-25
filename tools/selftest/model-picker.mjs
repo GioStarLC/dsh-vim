@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { now, transcript, composer, body, editor, flush, press, stored, fakeWindow, cardNode, settingsElements, MODEL, REASONING, opened, keydown, tap, expectedLabel, reset, check, checkAsync, step } from './harness.mjs'
+import { settled, now, transcript, composer, body, editor, flush, press, stored, fakeWindow, cardNode, settingsElements, MODEL, REASONING, opened, keydown, tap, expectedLabel, reset, check, checkAsync, step } from './harness.mjs'
 import { seed, nameText, toastText, seedVisible, CATALOG, FAVORITES, useFavorites, submittedRoutes, modelPickPanel, modelPickRows, modelPickCell, modelPickNames, modelPickRowIsHere, modelPickLevelChips, modelPickLanded, modelPickLevelNames, modelPickLevelOn, modelPickSelected, modelPickFooter } from './helpers.mjs'
 
 checkAsync('the model key opens a picker instead of walking the list', async () => {
@@ -18,6 +18,21 @@ checkAsync('the model key opens a picker instead of walking the list', async () 
     0,
     'a conversation off the list starts on the first entry rather than nowhere'
   )
+})
+
+checkAsync('the model picker paints with the host theme tokens', async () => {
+  seedVisible()
+  MODEL.offer(CATALOG)
+  useFavorites(FAVORITES)
+  MODEL.publish({ provider: 'kimi', model: 'kimi-k2' })
+  tap('w')
+  await flush()
+  const panel = modelPickPanel()
+  assert.ok(String(panel.style.background).includes('--dsw-alias-bg-layer-1'), 'the picker takes the host raised surface')
+  assert.ok(String(panel.style.color).includes('--dsw-alias-label-primary'), 'and the host ink')
+  const row = modelPickRows()[modelPickSelected()]
+  assert.ok(String(row.style.background).includes('--dsw-alias-interactive-bg-active'), 'the selection uses the host active fill')
+  tap('Escape')
 })
 
 checkAsync('the picker opens on the model in effect and tags it', async () => {
@@ -413,6 +428,23 @@ checkAsync('the picker carries the level over exactly as the walk did', async ()
     'a level the target never published is left off the selection'
   )
   assert.equal('reasoningEffort' in MODEL.calls[1], false, 'not even as an undefined field')
+})
+
+checkAsync('the model and level confirmed in the window become the new-conversation default', async () => {
+  seedVisible()
+  MODEL.offer(CATALOG)
+  useFavorites(FAVORITES)
+  MODEL.publish({ provider: 'deepseek', model: 'deepseek-chat', reasoningEffort: 'high' })
+  tap('w')
+  await flush()
+  tap('d')
+  tap('w')
+  await flush()
+  assert.deepEqual(
+    fakeWindow.__dshVim.settings().newSessionModel,
+    { provider: 'deepseek', model: 'deepseek-reasoner', reasoningEffort: 'high' },
+    'the confirmed choice is kept as the model and level a new conversation starts on'
+  )
 })
 
 checkAsync('a model the catalog does not offer is not on the picker', async () => {
@@ -918,6 +950,7 @@ checkAsync('the reasoning key steps the level inside the window, not behind it',
   )
   tap('q')
   await flush()
+  await settled()
   assert.equal(MODEL.calls.length, before + 2, 'and with the window down q steps the session again')
 })
 

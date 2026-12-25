@@ -16,16 +16,18 @@ import { paintNewSessionModel } from './board-sheet.js'
 import { setHistoryRepaint, closeBoardHistory, openBoardHistory, dropCarried, restoreDay, viewDay, backToToday } from './board-history.js'
 import { wireBoardHooks } from './board-hooks.js'
 import { BOARD } from './board-state.js'
-import { BOARD_HISTORY, BOARD_STORE, NOTE_STORE, HISTORY, JOURNAL } from './board-stores.js'
+import { BOARD_HISTORY, BOARD_STORE, HANDOFF_STORE, NOTE_STORE, HISTORY, JOURNAL } from './board-stores.js'
 import { installBoardCSS } from './board-css.js'
 import { MODELPICK, closeModelPick, setSheetPick, setSheetReady, confirmLevel, markedLevel, openModelPick, renderModelPick } from './model-picker.js'
+import { closeRecentDocs, recentSnapshot, stopRecentDocs, watchRecentDocs } from './recent-docs.js'
 import { catalogGroups, modelDirectories, offeredModels, modelEntries } from './models.js'
-import { PALETTE, setBoardOpenProbe, setSessionOpener, setPinAction, closePalette, cyclePhase, openPalette, paletteHeadline, refreshPalette, renderPalette, stopClock } from './task-window.js'
-import { PHASES_MODEL } from './phases.js'
+import { PALETTE, setBoardOpenProbe, setSessionOpener, setPinAction, setDraftQueuer, closeImplementWindow, closePalette, openPalette, paletteHeadline, refreshPalette, renderPalette, stopClock } from './task-window.js'
+import { allTagAssignments, sessionTagIds, setSessionTags, tagsOf } from './tags.js'
 import { watchEntries, stopEntries } from './entry.js'
 import { setSaidRepaint, turnsOf } from './turns.js'
 import { setDeliveryHook, watchRuns, loadRunStamps, forgetRuns, runSince } from './runs.js'
-import { setTaskContext, taskServices, statusOf, statusIsLive } from './sessions.js'
+import { watchContextBar, stopContextBar, checkContext, contextBarState } from './context-bar.js'
+import { setTaskContext, taskServices, statusOf, statusIsLive, pinnedSessionIds } from './sessions.js'
 import { hideToast } from './toast.js'
 import { doubleEnter, composerRoot, isComposerEditor, composerIsEmpty, onFocusIn, noteFocusReturn } from './focus.js'
 import { state, pointer, pickScroller, stopAnim, stopHold } from './scroll.js'
@@ -232,11 +234,16 @@ function makeApi() {
         onMore: PALETTE.onMore,
         headline: paletteHeadline(),
         total: PALETTE.pool.length,
+        mode: PALETTE.mode,
+        pinned: pinnedSessionIds(),
         // Whether the browsing block is the fallback batch rather than the
         // last three hours. The rows are the same either way; only the
         // heading differs, and a check has to be able to tell which one it
         // is looking at without reading the label.
         stale: PALETTE.stale,
+        view: PALETTE.view,
+        restoreDay: PALETTE.visibility && PALETTE.visibility.prev ? PALETTE.visibility.prev.day : '',
+        restoreIds: PALETTE.visibility && PALETTE.visibility.prev ? PALETTE.visibility.prev.ids.slice() : [],
         // The blocks the list is cut into, so the cut can be read without
         // counting elements — a heading is not a row, and `index` counts
         // conversations only.
@@ -258,7 +265,7 @@ function makeApi() {
             title: row.displayTitle,
             updatedAt: row.updatedAt,
             status: statusOf(row),
-            phase: PHASES_MODEL.get(row.id),
+            tags: sessionTagIds(row.id),
             turns: turnsOf(row),
             // 0 unless a turn is in flight and this plugin watched it start.
             since: statusIsLive(statusOf(row)) ? runSince(row.id) : 0,
@@ -269,8 +276,11 @@ function makeApi() {
     stop: function () {
       stopHold()
       stopAnim()
+      stopContextBar()
       closePalette()
+      closeImplementWindow()
       closeModelPick()
+      closeRecentDocs()
       closeBoard()
       commitBoardNote()
       hideToast()
@@ -364,30 +374,30 @@ function makeApi() {
     },
 
     /**
-     * Read, mark, cycle and forget stages.
+     * Read and write conversation tags.
      *
-     * `phase()` returns the whole map; `phase(id)` reads one conversation;
-     * `phase(id, 'code')` marks it and `phase(id, 'code', true)` cycles it;
-     * `clearPhases()` forgets every stage. Marking answers with a repaint
-     * when the window is up, exactly as a press of the stage key does, so a
-     * stage written here is not one a screen is still showing as absent.
+     * `tags()` returns the vocabulary and every assignment; `tags(id)` reads
+     * one conversation's tag ids; `tags(id, ids)` replaces them and answers
+     * with a repaint when the window is up, exactly as the popup does.
      */
-    phase: function (id, value, step) {
-      if (id === undefined) return PHASES_MODEL.all()
-      if (value === undefined) return PHASES_MODEL.get(id)
-      var next
-      if (step) next = cyclePhase(id)
-      else {
-        next = PHASES_MODEL.set(id, value)
-        if (PALETTE.open) renderPalette()
-      }
+    tags: function (id, ids) {
+      if (id === undefined) return { tags: tagsOf(), sessions: allTagAssignments() }
+      if (ids === undefined) return sessionTagIds(id)
+      var next = setSessionTags(id, ids)
+      if (PALETTE.open) renderPalette()
       return next
     },
-    /** Forget every stage. Kept apart from `phase` so a bare call cannot be a write. */
-    clearPhases: function () {
-      PHASES_MODEL.reset()
-      if (PALETTE.open) renderPalette()
-      return PHASES_MODEL.all()
+
+    /** The manual context bar's state and an on-demand reading. */
+    contextBar: function () {
+      return contextBarState()
+    },
+    contextCheck: function () {
+      return checkContext()
+    },
+    /** What the recent-documents window would show right now. */
+    recentDocs: function () {
+      return recentSnapshot()
     },
   }
 }
@@ -410,6 +420,9 @@ function apply(ctx) {
   })
   setSessionOpener(activateSession)
   setPinAction(pinToBoard)
+  setDraftQueuer(function (id, text) {
+    HANDOFF_STORE.push(id, text)
+  })
   // The history reads and writes days; the canvas is what redraws after.
   setSaidRepaint(renderBoard)
   setHistoryRepaint(function () {
@@ -446,6 +459,7 @@ function apply(ctx) {
   })
   taskServices.cache = undefined
   closePalette()
+  closeImplementWindow()
   closeModelPick()
   closeBoard()
   // A board being typed into belongs to the page that was rebuilt around
@@ -459,9 +473,6 @@ function apply(ctx) {
   // There may be a turn in flight whose start the previous page took down,
   // and this page is the same client rebuilt around it.
   loadRunStamps()
-  // Stages the previous page marked are this page's too.
-  PHASES_MODEL.load()
-
   load()
 
   ctx.effect(function () {
@@ -469,6 +480,9 @@ function apply(ctx) {
     // being asked of it: without it, no row could ever show how long its
     // turn has been going (the shell publishes no start time).
     watchRuns()
+    // The context bar reads pressure only for an explicit click; the watch
+    // exists so its offer appears after a turn settles or the view switches.
+    watchContextBar()
     // Forks are observed from the moment the page wakes, not from the
     // moment the board opens: a branch made in the sidebar while the board
     // was shut still has a line waiting for it.
@@ -477,6 +491,7 @@ function apply(ctx) {
     // screen sits, so the current binding is watched from the page waking,
     // not from the first keypress.
     watchEntries()
+    watchRecentDocs()
     window.addEventListener('keydown', onKeyDown, true)
     window.addEventListener('keyup', onKeyUp, true)
     window.addEventListener('keydown', onEscapeBlur)
@@ -496,8 +511,12 @@ function apply(ctx) {
     return function () {
       stopHold()
       stopAnim()
+      stopContextBar()
       closePalette()
+      closeImplementWindow()
       closeModelPick()
+      closeRecentDocs()
+      stopRecentDocs()
       closeBoard()
       commitBoardNote()
       hideToast()

@@ -1,23 +1,28 @@
 /**
- * The task window (f): the conversation pool split into what waits on the
- * reader, what is in flight, and the recent list; the rows, the selection and
- * the rename box; and the clocks the running chips carry.
+ * The task window (f): the conversation pool grouped by workspace in a fixed
+ * order (or the older attention/recent blocks when no workspace registry is
+ * published); the rows, the selection, rename, pin and archive; and the
+ * clocks the running chips carry.
  * 
  * The window is modal while it is up, and it owns no other surface. Where it
  * would otherwise reach into a peer — the board's open flag, switching the
  * main view, pinning a row — the peer supplies the action through a setter.
  */
-import { DEFAULTS, DONE_PULSE_MS, PALETTE_LIMIT, PALETTE_STEP, PALETTE_WINDOW_MS, PHASES, PLACES, ROW_CELLS } from './constants.js'
+import { BOARD_INBOX, DEFAULTS, DONE_PULSE_MS, PALETTE_LIMIT, PALETTE_STEP, PALETTE_WINDOW_MS, PLACES, ROW_CELLS, SESSION_FILTER_KEY, TAG_COLORS } from './constants.js'
 import { paletteText } from './strings.js'
 import { settings } from './preferences.js'
 import { isEditable } from './dom.js'
 import { reducedMotion, state, stopAnim, stopHold } from './scroll.js'
 import { clearFocusRequest } from './focus.js'
 import { attentionOf, elapsedText, runSince, watchRuns } from './runs.js'
-import { conversationPool, currentSession, folderIndex, hereIndex, statusIsLive, statusOf, taskServices } from './sessions.js'
-import { archiveSession, renameSession } from './session-actions.js'
-import { PHASES_MODEL } from './phases.js'
+import { conversationPool, currentSession, folderIndex, hereIndex, pinnedSessionIds, statusIsLive, statusOf, taskServices, workspaceGroups } from './sessions.js'
+import { archiveSession, moveWorkspace, renameSession, setSessionPinned } from './session-actions.js'
+import { createTag, removeTag, sessionTags, tagsOf, toggleSessionTag, toggleWorkspaceTag, updateTag, workspaceTags } from './tags.js'
 import { requestTurns as requestTurnCounts, drainPeeks as drainTurnPeeks, cancelPeeks as cancelTurnCounts, turnsOf } from './turns.js'
+import { applyNewSessionDefault } from './models.js'
+import { addRequirement, completeRequirements, moveRequirement, removeRequirement, reopenRequirement, requirementCount, requirementsOf, restoreRequirement, updateRequirement } from './requirements.js'
+import { hideInVisibility, prevIds, readVisibility, syncVisibility, touchVisibilityActivity, visibilityHidden, visibilityShown } from './visibility.js'
+import { OVERLAY, UI_INK } from './theme.js'
 
 /**
  * The board's open flag. The task window refuses to open over it; the board
@@ -69,6 +74,21 @@ export function setPinAction(fn) {
   pinSession = fn || function () {}
 }
 
+/**
+ * Queue words as a conversation's waiting draft, supplied by the board.
+ * @type {Function}
+ */
+let queueDraft = function () {}
+
+/**
+ * Register the way words are queued for a conversation's message box.
+ * @param {Function} fn - takes (sessionId, text).
+ * @returns {void}
+ */
+export function setDraftQueuer(fn) {
+  queueDraft = fn || function () {}
+}
+
 
 /**
  * Queue a turn count for every drawn row that does not have one yet. The
@@ -88,66 +108,65 @@ function requestTurns() {
  */
 function turnCountLanded() {
   if (!PALETTE.open) return
-  renderPalette()
-  drainTurnPeeks(turnCountLanded)
+  paintLandedTurns()
+  scheduleTurnDrain()
+}
+
+/**
+ * Open the next slot of turn-count peeks a beat later.
+ *
+ * A host that answers `sessionStats` at once would otherwise settle every
+ * queued row in one synchronous stack, so opening the window on a full list
+ * opened every session scope before the first frame. Deferring the next batch
+ * keeps the window responsive while the counts still arrive on their own.
+ * @returns {void}
+ */
+function scheduleTurnDrain() {
+  if (PALETTE.drainTimer) return
+  PALETTE.drainTimer = window.setTimeout(function () {
+    PALETTE.drainTimer = 0
+    if (!PALETTE.open) return
+    drainTurnPeeks(turnCountLanded)
+  }, 0)
+}
+
+/**
+ * Paint the turn counts that just landed, without rebuilding the list.
+ *
+ * Opening the window asks up to one count per row, and each answer arrives
+ * separately. Re-rendering the whole list for each of them was a burst of
+ * DOM work and forced layouts right when the reader was already reading the
+ * window, so a landing only touches its own cell. Every row is drawn with an
+ * (initially empty) turn cell in a column whose width is reserved up front,
+ * so a landing fills its cell in place and never shifts the row.
+ * @returns {void}
+ */
+function paintLandedTurns() {
+  if (!PALETTE.list) return
+  var changed = false
+  for (var i = 0; i < PALETTE.rows.length; i++) {
+    var summary = PALETTE.rows[i]
+    var turns = turnsOf(summary)
+    if (turns === null) continue
+    var text = turns + ' ' + paletteText('turnUnit')
+    var cell = PALETTE.turnCells[summary.id]
+    if (!cell || cell.textContent === text) continue
+    cell.textContent = text
+    cell.setAttribute('title', text)
+    changed = true
+  }
+  if (!changed) return
+  PALETTE.painted = paletteSignature()
+  scheduleFit()
 }
 
 /** Drop every queued and in-flight turn read. */
 function cancelPeeks() {
-  cancelTurnCounts()
-}
-
-/**
- * Mark one conversation, or take the mark off it, and repaint.
- *
- * Pressing the stage a conversation already carries clears it, which is how
- * a stage is removed: the control offers the same three words either way, so
- * "unmark" needs no word of its own — the lit one is the way back out. The
- * repaint is the point of routing every write through here: the ledger moves
- * at once, but a row still shows the old stage until something redraws it,
- * so a mark made here and one made by the stage key land the same way.
- * @param {string} id - session id.
- * @param {string} phase - the stage to mark, or the one to clear.
- * @returns {string} the stage now in effect ('' when it was cleared).
- */
-function setStage(id, phase) {
-  var next = PHASES_MODEL.get(id) === phase ? PHASES_MODEL.clear(id) : PHASES_MODEL.set(id, phase)
-  if (PALETTE.open) renderPalette()
-  return next
-}
-
-/**
- * The press handler for one stage word on one row.
- *
- * Built per word so the row and the stage are captured by value: a single
- * shared handler would read whichever row and stage the loop had reached by
- * the time the press arrived. The event is stopped because the row it sits
- * on switches conversations, and marking a stage is not that.
- * @param {string} id - session id.
- * @param {string} phase - the stage this word stands for.
- * @returns {Function} the mousedown handler.
- */
-function stageHandler(id, phase) {
-  return function (ev) {
-    ev.preventDefault()
-    ev.stopPropagation()
-    setStage(id, phase)
+  if (PALETTE.drainTimer) {
+    window.clearTimeout(PALETTE.drainTimer)
+    PALETTE.drainTimer = 0
   }
-}
-
-/**
- * Advance one conversation to the next stage, and repaint the window.
- *
- * Kept beside the click path as the keyboard's way through the same
- * vocabulary: the words on the row already show the order, so a press of the
- * stage key no longer asks the reader to remember it.
- * @param {string} id - session id.
- * @returns {string} the stage now in effect ('' when it cycled to idle).
- */
-function cyclePhase(id) {
-  var next = PHASES_MODEL.cycle(id)
-  if (PALETTE.open) renderPalette()
-  return next
+  cancelTurnCounts()
 }
 
 // ---------------------------------------------------------------------
@@ -175,6 +194,12 @@ var PALETTE = {
   open: false,
   pool: [],
   /**
+   * The search views' pool: the same conversations as `pool` plus the ones
+   * hidden from the plain list. Only a query reads it, so searching can reach
+   * rows the filters keep off screen.
+   */
+  searchPool: [],
+  /**
    * The attention blocks, read off the whole pool before any recency cut:
    * `mine` is what is waiting on the reader, `live` what is in flight and
    * needs nobody. Kept apart from `today` / `older` because they answer a
@@ -198,11 +223,45 @@ var PALETTE = {
   older: [],
   /** How many of `older` are currently on screen. Zero until asked for. */
   olderShown: 0,
+  /** `workspace` when the host publishes workspaces, else the legacy recency layout. */
+  mode: 'legacy',
+  /** The fixed workspace groups of the workspace layout, each with all its rows. */
+  groups: [],
+  /** The host's pinned conversations, as a lookup for the pin marker. */
+  pinned: Object.create(null),
+  /** The workspace awaiting delete confirmation, or null. */
+  deleteConfirm: null,
+  /** Whether a workspace add or delete request is in flight. */
+  workspaceBusy: false,
+  /** The implement window's needs stage, or its closed shape. */
+  requirements: closedRequirements(),
+  /** The active search text, lower-cased at match time; filtering both workspaces and titles. */
+  query: '',
+  /**
+   * Workspace accounts the reader has hidden, valued by the session ids that
+   * were present when it was hidden. An account whose workspace gains a
+   * session id outside that snapshot shows again on its own.
+   */
+  hiddenWorkspaces: Object.create(null),
+  /** The visibility store for the open window: today's list, hide records, last content day. */
+  visibility: null,
+  /** Which list the window draws: `today`, or the last content day (`restore`). */
+  view: 'today',
+  /** The header's restore / back-to-today toggle. */
+  restoreButton: null,
+  /** Conversations whose fork request is in flight, keyed by parent id. */
+  forking: Object.create(null),
+  searchInput: null,
+  /** The separate configuration window over the list, or null while closed. */
+  config: { open: false, host: null, panel: null, list: null, status: null, query: '', dragKey: '', dropNode: null },
+  /** The tags popup over the list, or its closed shape. */
+  tags: closedTags(),
+  newSessionBusy: false,
   rows: [],
   /**
-   * The blocks this repaint drew, in order: `{kind, label, count, rows}`.
-   * `kind` is `folder`, `plain` (conversations no folder accounts for) or
-   * `more`; only the labelled kinds get a header line.
+   * The blocks this repaint drew, in order: `{kind, label, info, count, rows}`.
+   * `kind` is `workspace` in the fixed workspace layout, or `mine`, `live`,
+   * `recent` and `more` in the recency fallback.
    */
   sections: [],
   /**
@@ -234,27 +293,39 @@ var PALETTE = {
   footer: null,
   /** The conversation on screen for this repaint, by id; '' when none. */
   here: '',
-  /** Whether `here` is one of the rows this repaint is drawing. */
-  hereOn: false,
   renameInput: null,
   renaming: null,
-  folders: Object.create(null),
   /**
    * The shared column tracks of the rows on screen, and the cells they were
    * fitted to. `auto` until the repaint has measured them, which is what
    * lets the tag, state, turn and time cells line up down the list.
    */
-  tracks: { here: 'auto', phase: 'auto', status: 'auto', turns: 'auto', meta: 'auto' },
+  tracks: { tags: 'auto', status: 'auto', turns: 'auto', meta: 'auto', actions: 'auto' },
   /** The template those tracks last produced, so a no-op fit writes nothing. */
   template: '',
   /** The cells of this repaint, per shared column. */
-  columns: { here: [], phase: [], status: [], turns: [], meta: [] },
+  columns: { tags: [], status: [], turns: [], meta: [], actions: [] },
   /** The live clocks of this repaint: { chip, label, since } per running row. */
   clocks: [],
   /** The "just finished" chips of this repaint, in draw order. */
   doneChips: [],
   /** The one-second tick that keeps those clocks honest. */
   clockTimer: 0,
+  /** The drawn content of the last paint, so an unchanged feed update costs nothing. */
+  painted: '',
+  /** The row elements of the last paint, by conversation id. */
+  nodesById: Object.create(null),
+  /** The turn-count cells of the last paint, by conversation id. */
+  turnCells: Object.create(null),
+  /** The "More" heading of the last paint, so the selection can move onto it. */
+  moreHeader: null,
+  /** The cursor the last paint marked, so a move clears only the old mark. */
+  activeIndex: 0,
+  activeOnMore: false,
+  /** A pending column re-fit, coalesced onto the next frame. */
+  fitRaf: 0,
+  /** A pending batch of turn-count peeks, started once the current one lands. */
+  drainTimer: 0,
   unsubscribes: [],
 }
 
@@ -278,53 +349,630 @@ var CLOCK_INTERVAL_MS = 60 * 1000
  * state to stay legible.
  */
 var PALETTE_UI = {
-  backdrop: {
-    position: 'fixed',
-    left: '0',
-    top: '0',
-    right: '0',
-    bottom: '0',
-    display: 'flex',
+  // The task window and its stacked dialogs read the shared window chrome in
+  // theme.js; only the placement and the surface tint stay local.
+  backdrop: Object.assign({}, OVERLAY.backdrop, {
     alignItems: 'flex-start',
-    justifyContent: 'center',
-    background: 'rgba(0, 0, 0, 0.35)',
     zIndex: '2147483000',
-    // The window stays up while the page behind it is used, so the backdrop
-    // is a surface to look through, not a wall: the card takes the clicks,
-    // everything under the backdrop keeps working. This is also what lets
-    // the pointer tell the two apart — `elementFromPoint` over the card
-    // answers with the card, and anywhere else answers with the page.
-    // A press out there therefore reaches the page *and* puts the window
-    // away, which is the exit that needs no key.
-    pointerEvents: 'none',
-  },
-  panel: {
+  }),
+  panel: Object.assign({}, OVERLAY.panel, {
     marginTop: '14vh',
-    display: 'flex',
-    flexDirection: 'column',
-    background: 'rgba(26, 26, 30, 0.98)',
-    color: '#f2f2f4',
-    border: '1px solid rgba(255, 255, 255, 0.14)',
-    borderRadius: '12px',
-    boxShadow: '0 18px 48px rgba(0, 0, 0, 0.45)',
-    overflow: 'hidden',
-    // The card is the one part of the overlay that is interactive.
-    pointerEvents: 'auto',
-  },
-  header: {
-    display: 'flex',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    padding: '10px 14px',
-    fontSize: '0.88em',
-    letterSpacing: '0.04em',
-    opacity: '0.6',
-    borderBottom: '1px solid rgba(255, 255, 255, 0.10)',
-  },
+    background: UI_INK.base,
+  }),
+  header: Object.assign({}, OVERLAY.header, {
+    padding: '12px 14px 12px 18px',
+  }),
+  headerTitle: OVERLAY.title,
+  headerSummary: Object.assign({}, OVERLAY.summary, {
+    marginLeft: '4px',
+  }),
+  headerSpacer: OVERLAY.spacer,
   list: {
     flex: '1 1 auto',
     overflowY: 'auto',
-    padding: '6px',
+    padding: '4px 8px 8px',
+  },
+  tools: {
+    padding: '10px 14px',
+    borderBottom: '1px solid ' + UI_INK.line,
+  },
+  searchInput: Object.assign({}, OVERLAY.input, {
+    width: '196px',
+    flex: '0 0 auto',
+  }),
+  headerCount: {
+    fontVariantNumeric: 'tabular-nums',
+    fontSize: '0.86em',
+    color: UI_INK.inkSoft,
+    whiteSpace: 'nowrap',
+  },
+  headerButton: OVERLAY.iconButton,
+  headerTextButton: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    boxSizing: 'border-box',
+    height: '30px',
+    flex: '0 0 auto',
+    padding: '0 10px',
+    borderRadius: '8px',
+    border: '1px solid ' + UI_INK.line,
+    background: UI_INK.well,
+    color: UI_INK.inkSoft,
+    fontSize: '0.82em',
+    cursor: 'pointer',
+    userSelect: 'none',
+    whiteSpace: 'nowrap',
+  },
+  configOverlay: Object.assign({}, OVERLAY.backdrop, {
+    pointerEvents: 'auto',
+  }),
+  configPanel: Object.assign({}, OVERLAY.panel, {
+    width: 'min(440px, 90vw)',
+    maxHeight: '72vh',
+  }),
+  requirePanel: {
+    width: 'min(560px, 92vw)',
+    maxHeight: '78vh',
+  },
+  implementPanel: {
+    width: 'min(760px, 94vw)',
+    height: 'min(600px, 82vh)',
+    maxHeight: '82vh',
+  },
+  reqBody: {
+    flex: '1 1 auto',
+    minHeight: '0',
+    display: 'flex',
+  },
+  reqRail: {
+    flex: '0 0 auto',
+    width: '200px',
+    minWidth: '0',
+    overflowY: 'auto',
+    padding: '4px 8px 8px',
+    borderRight: '1px solid ' + UI_INK.line,
+    display: 'flex',
+    flexDirection: 'column',
+    gap: '2px',
+  },
+  reqMain: {
+    flex: '1 1 auto',
+    minWidth: '0',
+    minHeight: '0',
+    display: 'flex',
+    flexDirection: 'column',
+  },
+  implementList: {
+    flex: '1 1 auto',
+    minHeight: '0',
+    overflowY: 'auto',
+    padding: '2px 10px 8px',
+    display: 'flex',
+    flexDirection: 'column',
+    gap: '4px',
+  },
+  requireLabel: {
+    padding: '2px 16px 6px',
+    fontSize: '0.78em',
+    fontWeight: '600',
+    letterSpacing: '0.03em',
+    color: UI_INK.inkFaint,
+    userSelect: 'none',
+  },
+  requireList: {
+    flex: '0 1 auto',
+    maxHeight: '40vh',
+    overflowY: 'auto',
+    padding: '2px 10px 8px',
+    display: 'flex',
+    flexDirection: 'column',
+    gap: '4px',
+  },
+  requireRow: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: '8px',
+    padding: '7px 10px',
+    borderRadius: '8px',
+    border: '1px solid transparent',
+    background: 'transparent',
+    color: UI_INK.ink,
+    fontSize: '0.9em',
+    cursor: 'pointer',
+    userSelect: 'none',
+  },
+  requireRowActive: OVERLAY.rowActive,
+  requireRowName: {
+    flex: '1 1 auto',
+    minWidth: '0',
+    overflow: 'hidden',
+    whiteSpace: 'nowrap',
+    textOverflow: 'ellipsis',
+  },
+  requireRowCount: {
+    flex: '0 0 auto',
+    fontSize: '0.78em',
+    color: UI_INK.inkFaint,
+    fontVariantNumeric: 'tabular-nums',
+  },
+  configHeader: Object.assign({}, OVERLAY.header, {
+    justifyContent: 'space-between',
+    padding: '12px 16px 10px',
+  }),
+  configTitle: OVERLAY.title,
+  configHint: {
+    padding: '0 16px 10px',
+    fontSize: '0.8em',
+    lineHeight: '1.5',
+    opacity: '0.55',
+  },
+  configSearchWrap: {
+    padding: '0 16px 10px',
+  },
+  configList: {
+    flex: '1 1 auto',
+    overflowY: 'auto',
+    padding: '4px 10px 8px',
+    display: 'flex',
+    flexDirection: 'column',
+    gap: '4px',
+  },
+  configRow: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: '8px',
+    padding: '6px 8px',
+    borderRadius: '8px',
+    background: UI_INK.well,
+  },
+  configRowDragging: {
+    opacity: '0.45',
+  },
+  configGrip: {
+    flex: '0 0 auto',
+    width: '14px',
+    color: UI_INK.inkGhost,
+    fontSize: '0.82em',
+    lineHeight: '1',
+    letterSpacing: '-2px',
+    cursor: 'grab',
+    userSelect: 'none',
+    textAlign: 'center',
+  },
+  configToggle: {
+    flex: '0 0 auto',
+    width: '20px',
+    height: '20px',
+    display: 'inline-flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    boxSizing: 'border-box',
+    borderRadius: '5px',
+    border: '1px solid ' + UI_INK.edge,
+    background: UI_INK.fill,
+    fontSize: '0.8em',
+    cursor: 'pointer',
+    userSelect: 'none',
+  },
+  configToggleOff: {
+    background: 'transparent',
+    borderColor: UI_INK.lineStrong,
+    color: UI_INK.inkOff,
+  },
+  configName: {
+    flex: '1 1 auto',
+    minWidth: '0',
+    overflow: 'hidden',
+    whiteSpace: 'nowrap',
+    textOverflow: 'ellipsis',
+    fontSize: '0.9em',
+    opacity: '0.88',
+  },
+  configNameOff: {
+    opacity: '0.42',
+  },
+  configMove: {
+    flex: '0 0 auto',
+    width: '24px',
+    height: '24px',
+    display: 'inline-flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    boxSizing: 'border-box',
+    borderRadius: '6px',
+    border: '1px solid ' + UI_INK.lineStrong,
+    background: UI_INK.well,
+    color: UI_INK.ink,
+    fontSize: '0.85em',
+    lineHeight: '1',
+    cursor: 'pointer',
+    userSelect: 'none',
+  },
+  configMoveOff: {
+    opacity: '0.25',
+    cursor: 'default',
+  },
+  configFooter: Object.assign({}, OVERLAY.footer, {
+    display: 'flex',
+    alignItems: 'center',
+    gap: '8px',
+    padding: '10px 16px 12px',
+  }),
+  configStatus: {
+    flex: '1 1 auto',
+    minWidth: '0',
+    fontSize: '0.78em',
+    opacity: '0.6',
+    overflow: 'hidden',
+    whiteSpace: 'nowrap',
+    textOverflow: 'ellipsis',
+  },
+  configButton: {
+    flex: '0 0 auto',
+    padding: '5px 12px',
+    borderRadius: '8px',
+    border: '1px solid ' + UI_INK.lineStrong,
+    background: UI_INK.fill,
+    color: UI_INK.ink,
+    fontSize: '0.84em',
+    cursor: 'pointer',
+    userSelect: 'none',
+  },
+  configButtonPrimary: {
+    background: UI_INK.fill,
+    borderColor: UI_INK.edge,
+  },
+  /** The needs popup's primary action: the one accent-coloured button. */
+  reqPrimary: {
+    flex: '0 0 auto',
+    padding: '6px 14px',
+    borderRadius: '8px',
+    border: '1px solid ' + UI_INK.accent,
+    background: 'transparent',
+    color: UI_INK.accent,
+    fontSize: '0.86em',
+    fontWeight: '500',
+    cursor: 'pointer',
+    userSelect: 'none',
+    whiteSpace: 'nowrap',
+  },
+  /** A quiet line of meta under the header: what the list holds. */
+  reqCount: {
+    flex: '1 1 auto',
+    minWidth: '0',
+    fontSize: '0.78em',
+    color: UI_INK.inkFaint,
+    overflow: 'hidden',
+    whiteSpace: 'nowrap',
+    textOverflow: 'ellipsis',
+  },
+  /** One group's heading in the needs list ("待处理" / "已完成"). */
+  reqSection: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: '6px',
+    padding: '8px 4px 2px',
+    fontSize: '0.76em',
+    fontWeight: '600',
+    letterSpacing: '0.03em',
+    color: UI_INK.inkFaint,
+    userSelect: 'none',
+  },
+  reqRow: {
+    display: 'flex',
+    alignItems: 'flex-start',
+    gap: '8px',
+    padding: '8px 10px',
+    borderRadius: '10px',
+    background: UI_INK.well,
+    cursor: 'pointer',
+    border: '1px solid transparent',
+  },
+  reqRowActive: {
+    background: UI_INK.fill,
+    borderColor: UI_INK.lineStrong,
+    boxShadow: 'inset 2px 0 0 ' + UI_INK.accent,
+  },
+  reqRowDone: {
+    background: 'transparent',
+    borderColor: UI_INK.lineSoft,
+    cursor: 'default',
+  },
+  reqEditRow: {
+    flexDirection: 'column',
+    alignItems: 'stretch',
+    gap: '8px',
+    cursor: 'default',
+  },
+  reqEditActions: {
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'flex-end',
+    gap: '8px',
+  },
+  reqEditPlace: {
+    flex: '0 0 auto',
+    fontSize: '0.8em',
+    color: UI_INK.inkFaint,
+    whiteSpace: 'nowrap',
+    userSelect: 'none',
+  },
+  reqWorkspaceSelect: {
+    flex: '1 1 auto',
+    minWidth: '0',
+    boxSizing: 'border-box',
+    font: 'inherit',
+    fontSize: '0.84em',
+    height: '30px',
+    padding: '4px 8px',
+    borderRadius: '7px',
+    border: '1px solid ' + UI_INK.lineStrong,
+    background: UI_INK.well,
+    color: UI_INK.ink,
+    cursor: 'pointer',
+  },
+  reqCheck: {
+    flex: '0 0 auto',
+    width: '20px',
+    height: '20px',
+    display: 'inline-flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    boxSizing: 'border-box',
+    borderRadius: '5px',
+    border: '1px solid ' + UI_INK.edge,
+    background: 'transparent',
+    color: UI_INK.accent,
+    fontSize: '0.8em',
+    cursor: 'pointer',
+    userSelect: 'none',
+    marginTop: '1px',
+  },
+  reqCheckOff: {
+    background: 'transparent',
+    borderColor: UI_INK.lineStrong,
+    color: 'transparent',
+  },
+  reqDoneMark: {
+    flex: '0 0 auto',
+    width: '20px',
+    height: '20px',
+    display: 'inline-flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    boxSizing: 'border-box',
+    borderRadius: '5px',
+    border: '1px solid ' + UI_INK.lineSoft,
+    color: UI_INK.done,
+    fontSize: '0.8em',
+    userSelect: 'none',
+    marginTop: '1px',
+  },
+  reqText: {
+    flex: '1 1 auto',
+    minWidth: '0',
+    whiteSpace: 'pre-wrap',
+    wordBreak: 'break-word',
+    lineHeight: '1.5',
+    fontSize: '0.9em',
+  },
+  reqTextDone: {
+    display: '-webkit-box',
+    WebkitBoxOrient: 'vertical',
+    WebkitLineClamp: '2',
+    overflow: 'hidden',
+    maxHeight: '3em',
+    textDecoration: 'line-through',
+    color: UI_INK.inkFaint,
+  },
+  reqActions: {
+    flex: '0 0 auto',
+    display: 'flex',
+    alignItems: 'center',
+    gap: '2px',
+  },
+  reqAction: {
+    flex: '0 0 auto',
+    padding: '2px 7px',
+    borderRadius: '6px',
+    border: '1px solid transparent',
+    background: 'transparent',
+    color: UI_INK.inkSoft,
+    fontSize: '0.8em',
+    lineHeight: '1.5',
+    cursor: 'pointer',
+    userSelect: 'none',
+    whiteSpace: 'nowrap',
+  },
+  reqJump: {
+    flex: '0 0 auto',
+    padding: '2px 7px',
+    borderRadius: '6px',
+    border: '1px solid transparent',
+    background: 'transparent',
+    color: UI_INK.accent,
+    fontSize: '0.8em',
+    lineHeight: '1.5',
+    cursor: 'pointer',
+    userSelect: 'none',
+    whiteSpace: 'nowrap',
+  },
+  /** The small square remove button used by the tags manager. */
+  reqDelete: {
+    flex: '0 0 auto',
+    width: '22px',
+    height: '22px',
+    display: 'inline-flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    boxSizing: 'border-box',
+    borderRadius: '6px',
+    border: '1px solid ' + UI_INK.lineStrong,
+    background: UI_INK.well,
+    color: UI_INK.ink,
+    fontSize: '0.85em',
+    lineHeight: '1',
+    cursor: 'pointer',
+    userSelect: 'none',
+  },
+  /** The undo offer beside the footer status, shown only while it applies. */
+  reqUndo: {
+    flex: '0 0 auto',
+    padding: '3px 9px',
+    borderRadius: '6px',
+    border: '1px solid ' + UI_INK.lineStrong,
+    background: 'transparent',
+    color: UI_INK.ink,
+    fontSize: '0.8em',
+    cursor: 'pointer',
+    userSelect: 'none',
+    whiteSpace: 'nowrap',
+  },
+  reqInputRow: {
+    display: 'flex',
+    alignItems: 'flex-end',
+    gap: '8px',
+    padding: '4px 16px 12px',
+  },
+  reqInput: Object.assign({}, OVERLAY.input, {
+    flex: '1 1 auto',
+    height: '32px',
+    lineHeight: '20px',
+    padding: '6px 10px',
+    resize: 'none',
+    overflowY: 'hidden',
+    whiteSpace: 'pre-wrap',
+    wordBreak: 'break-word',
+  }),
+  tagCell: {
+    justifySelf: 'end',
+    minWidth: '0',
+    maxWidth: '100%',
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'flex-end',
+  },
+  tagButton: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: '4px',
+    boxSizing: 'border-box',
+    maxWidth: '100%',
+    overflow: 'hidden',
+    padding: '2px 7px',
+    borderRadius: '999px',
+    border: '1px solid ' + UI_INK.line,
+    background: 'transparent',
+    color: UI_INK.inkSoft,
+    fontSize: '0.78em',
+    lineHeight: '1.5',
+    whiteSpace: 'nowrap',
+    cursor: 'pointer',
+    userSelect: 'none',
+  },
+  tagChip: {
+    flex: '0 0 auto',
+    padding: '1px 7px',
+    borderRadius: '999px',
+    border: '1px solid transparent',
+    fontSize: '0.78em',
+    lineHeight: '1.5',
+    whiteSpace: 'nowrap',
+    fontWeight: '500',
+  },
+  tagsPanel: {
+    width: 'min(540px, 92vw)',
+    maxHeight: '80vh',
+  },
+  tagsBody: {
+    flex: '1 1 auto',
+    overflowY: 'auto',
+    padding: '2px 16px 14px',
+    display: 'flex',
+    flexDirection: 'column',
+    gap: '12px',
+  },
+  tagOptions: {
+    display: 'flex',
+    flexWrap: 'wrap',
+    gap: '8px',
+  },
+  tagOption: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: '6px',
+    padding: '5px 11px',
+    borderRadius: '999px',
+    border: '1px solid transparent',
+    fontSize: '0.88em',
+    lineHeight: '1.4',
+    cursor: 'pointer',
+    userSelect: 'none',
+  },
+  tagOptionOn: {
+    fontWeight: '600',
+  },
+  tagOptionDot: {
+    width: '7px',
+    height: '7px',
+    borderRadius: '50%',
+    background: 'currentColor',
+    flex: '0 0 auto',
+  },
+  tagSection: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: '8px',
+    padding: '10px 12px',
+    borderRadius: '10px',
+    background: UI_INK.well,
+    border: '1px solid ' + UI_INK.lineSoft,
+  },
+  tagSectionTitle: {
+    fontSize: '0.82em',
+    color: UI_INK.inkSoft,
+  },
+  tagCreateRow: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: '8px',
+  },
+  tagNameInput: Object.assign({}, OVERLAY.input, {
+    flex: '1 1 auto',
+    height: '32px',
+  }),
+  tagSwatches: {
+    display: 'flex',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    gap: '6px',
+  },
+  tagSwatch: {
+    width: '18px',
+    height: '18px',
+    boxSizing: 'border-box',
+    borderRadius: '50%',
+    border: '2px solid transparent',
+    cursor: 'pointer',
+    userSelect: 'none',
+  },
+  tagSwatchOn: {
+    borderColor: UI_INK.ink,
+  },
+  tagManageRow: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: '8px',
+    padding: '10px 12px',
+    borderRadius: '10px',
+    background: UI_INK.well,
+    border: '1px solid ' + UI_INK.lineSoft,
+  },
+  tagManageLine: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: '8px',
   },
   /**
    * A grid, not a row of boxes: every cell keeps its column, so the
@@ -335,15 +983,20 @@ var PALETTE_UI = {
   row: {
     display: 'grid',
     alignItems: 'center',
-    gap: '8px',
+    gap: '10px',
     // Horizontal padding only: the vertical half is the row-spacing
     // preference, written per row in `buildRow`.
-    padding: '0 10px',
-    borderRadius: '7px',
+    padding: '0 8px 0 12px',
+    borderRadius: '10px',
     cursor: 'pointer',
   },
   rowActive: {
-    background: 'rgba(255, 255, 255, 0.12)',
+    background: 'linear-gradient(90deg, rgba(196, 181, 253, 0.17), rgba(196, 181, 253, 0.035))',
+    boxShadow: 'inset 2px 0 0 ' + UI_INK.accent,
+  },
+  /** A turn finished and nobody has opened the conversation yet. */
+  rowUnread: {
+    boxShadow: 'inset 0 0 0 1px ' + UI_INK.done,
   },
   /**
    * A row in the "in flight" block: the same row, told to stop asking for
@@ -359,43 +1012,122 @@ var PALETTE_UI = {
     opacity: '0.62',
   },
   /**
-   * A block heading: a folder name, or the "More" seat.
+   * A block heading: a workspace name, a legacy block name, or the "More" seat.
    *
    * It is not a row and must not read as one — no hover, no selection, no
    * pointer — so it carries no border, no radius and a weaker colour than
    * any row's text. It sits above its rows rather than beside them, which
    * is why it is not part of the row grid at all.
    *
-   * It is dimmer than a row, not faint: with the folder name off every row,
-   * this heading is the one thing that says which folder the rows under it
-   * belong to, so it has to carry that on its own.
+   * It is dimmer than a row, not faint: it is the one thing that says which
+   * workspace the rows under it belong to, so it has to carry that on its own.
    */
   sectionHeader: {
     display: 'flex',
     alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: '8px',
-    padding: '6px 10px 2px',
-    fontSize: '0.8em',
-    letterSpacing: '0.06em',
-    textTransform: 'uppercase',
-    opacity: '0.62',
+    justifyContent: 'flex-start',
+    gap: '7px',
+    padding: '15px 10px 7px',
+    fontSize: '0.85em',
+    letterSpacing: '0.03em',
+    textTransform: 'none',
+    fontWeight: '600',
+    color: UI_INK.inkFaint,
     userSelect: 'none',
     whiteSpace: 'nowrap',
   },
   sectionName: {
+    color: UI_INK.inkSoft,
     overflow: 'hidden',
     whiteSpace: 'nowrap',
     textOverflow: 'ellipsis',
+  },
+  sectionTitle: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: '7px',
+    minWidth: '0',
+    flex: '0 1 auto',
+  },
+  sectionFolder: {
+    flex: '0 0 auto',
+    display: 'inline-flex',
+    alignItems: 'center',
+    lineHeight: '0',
+    opacity: '0.8',
+  },
+  sectionTags: {
+    flex: '0 1 auto',
+    minWidth: '0',
+    display: 'flex',
+    alignItems: 'center',
+    gap: '4px',
+    overflow: 'hidden',
   },
   sectionCount: {
     flex: '0 0 auto',
     fontVariantNumeric: 'tabular-nums',
   },
+  sectionInfo: {
+    flex: '0 0 auto',
+    textTransform: 'none',
+    letterSpacing: '0',
+    color: UI_INK.inkFaint,
+    fontSize: '0.96em',
+    fontWeight: '400',
+  },
+  sectionSpacer: {
+    flex: '1 1 auto',
+  },
+  sectionAdd: {
+    flex: '0 0 auto',
+    display: 'inline-flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: '4px',
+    boxSizing: 'border-box',
+    height: '22px',
+    marginLeft: '3px',
+    padding: '0 8px',
+    borderRadius: '6px',
+    border: '1px solid ' + UI_INK.line,
+    background: UI_INK.well,
+    color: UI_INK.inkSoft,
+    fontSize: '0.95em',
+    fontWeight: '500',
+    letterSpacing: '0',
+    lineHeight: '1',
+    cursor: 'pointer',
+    whiteSpace: 'nowrap',
+  },
+  sectionDelete: {
+    flex: '0 0 auto',
+    display: 'inline-flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    boxSizing: 'border-box',
+    height: '22px',
+    marginLeft: '3px',
+    padding: '0 7px',
+    borderRadius: '6px',
+    border: '1px solid transparent',
+    background: 'transparent',
+    color: UI_INK.inkFaint,
+    fontSize: '0.95em',
+    fontWeight: '500',
+    letterSpacing: '0',
+    lineHeight: '1',
+    cursor: 'pointer',
+    whiteSpace: 'nowrap',
+  },
+  sectionDeleteConfirm: {
+    color: '#f87171',
+    borderColor: 'rgba(248, 113, 113, 0.45)',
+  },
   /** The "More" seat: a heading that also says how much is behind it. */
   sectionMore: {
     paddingTop: '10px',
-    borderTop: '1px solid rgba(255, 255, 255, 0.10)',
+    borderTop: '1px solid ' + UI_INK.line,
   },
   /**
    * The "More" seat with the cursor on it.
@@ -406,49 +1138,46 @@ var PALETTE_UI = {
    * cursor can stand on.
    */
   sectionActive: {
-    background: 'rgba(255, 255, 255, 0.12)',
+    background: UI_INK.fill,
     borderRadius: '7px',
     opacity: '0.92',
   },
-  /**
-   * The folder a row lives in, in front of its name rather than beside it.
-   *
-   * Plain dimmed text, not a badge: the "More" block can be forty rows long
-   * and forty little pills in a column of their own is noise, and the whole
-   * point of dropping the column is that nothing here costs a row its width.
-   * The gap is the separator — the reader is told which folder by reading it,
-   * not by a shape that could be mistaken for the state chip's.
-   */
-  folderPrefix: {
+  pinSuffix: {
     fontSize: '0.82em',
-    opacity: '0.5',
+    color: UI_INK.accent,
+    opacity: '0.85',
     whiteSpace: 'nowrap',
-    marginRight: '8px',
+    marginLeft: '6px',
   },
   title: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: '6px',
     minWidth: '0',
     overflow: 'hidden',
     whiteSpace: 'nowrap',
     textOverflow: 'ellipsis',
     textAlign: 'left',
+    color: UI_INK.inkSoft,
+  },
+  titleActive: {
+    color: UI_INK.ink,
+    fontWeight: '500',
   },
   /**
    * The conversation's name, inside the name cell.
    *
-   * Dimmed, and deliberately so: the folder prefix in front of it is the
-   * thing that says where a row lives, and the name is what the reader reads
-   * once the folder has told them this row is worth reading. Weighting them
-   * the other way round made every row look equally worth reading, which is
-   * what a flat list has to avoid — a screen of names all at full strength
-   * is a screen nobody scans.
-   *
-   * It stays well clear of unreadable: this is still the row's own subject.
-   * The opacity sits on this span rather than on the cell around it because
-   * the folder prefix is a child of that cell, and opacity multiplies — a
-   * dimmed cell would have taken the already-dim prefix down with it.
+   * Dimmed, and deliberately so: the workspace heading is what says where a
+   * row lives, and the name is what the reader reads once that has told them
+   * this row is worth reading. A screen of names all at full strength is a
+   * screen nobody scans. The opacity sits on this span rather than on the
+   * cell around it so the pin marker beside it keeps its own weight.
    */
   nameText: {
     opacity: '0.72',
+    minWidth: '0',
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
   },
   renameInput: {
     minWidth: '0',
@@ -456,9 +1185,9 @@ var PALETTE_UI = {
     fontSize: '1em',
     padding: '2px 6px',
     borderRadius: '5px',
-    border: '1px solid rgba(255, 255, 255, 0.38)',
-    background: 'rgba(255, 255, 255, 0.08)',
-    color: '#f2f2f4',
+    border: '1px solid ' + UI_INK.edge,
+    background: UI_INK.fill,
+    color: UI_INK.ink,
     outline: 'none',
   },
   meta: {
@@ -468,6 +1197,29 @@ var PALETTE_UI = {
     // "2 小时前" is one thought, and the column is measured off these cells:
     // see the note on `turns`.
     whiteSpace: 'nowrap',
+  },
+  rowActions: {
+    justifySelf: 'end',
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: '2px',
+  },
+  rowAction: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    width: '22px',
+    height: '22px',
+    padding: '0',
+    borderRadius: '6px',
+    border: 'none',
+    background: 'transparent',
+    color: 'inherit',
+    fontSize: '0.8em',
+    cursor: 'pointer',
+    userSelect: 'none',
+    whiteSpace: 'nowrap',
+    lineHeight: '1',
   },
   turns: {
     justifySelf: 'end',
@@ -488,10 +1240,21 @@ var PALETTE_UI = {
    */
   status: {
     justifySelf: 'start',
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: '5px',
     fontSize: '0.82em',
-    padding: '1px 7px',
-    borderRadius: '5px',
+    fontWeight: '500',
+    padding: '2px 8px',
+    borderRadius: '999px',
     whiteSpace: 'nowrap',
+  },
+  statusDot: {
+    width: '5px',
+    height: '5px',
+    borderRadius: '50%',
+    background: 'currentColor',
+    flex: '0 0 auto',
   },
   /**
    * "Where you are", as a chip of its own beside the state.
@@ -501,80 +1264,40 @@ var PALETTE_UI = {
    * which row the window is pointing at must not borrow that language.
    */
   here: {
-    justifySelf: 'end',
-    fontSize: '0.82em',
-    padding: '1px 7px',
-    borderRadius: '5px',
-    whiteSpace: 'nowrap',
-    color: '#c4b5fd',
-    background: 'rgba(167, 139, 250, 0.16)',
-  },
-  statusPending: { color: '#fbbf24', background: 'rgba(251, 191, 36, 0.14)' },
-  statusRunning: { color: '#4ade80', background: 'rgba(74, 222, 128, 0.14)' },
-  statusDone: { color: '#7dd3fc', background: 'rgba(125, 211, 252, 0.14)' },
-  /**
-   * The stage control: all three stages laid out on every row, the current
-   * one lit.
-   *
-   * Laying the whole vocabulary out is what removes the guesswork a single
-   * chip had. A lone chip showed one word and left the reader to wonder what
-   * the other options were, in what order they came, and what an empty seat
-   * even meant; here every row shows the same three words, so the set and
-   * the order need no remembering, and "unmarked" is plainly all three
-   * dimmed rather than a placeholder character nobody can read.
-   *
-   * A word is a button: press it to mark, press the lit one to take the mark
-   * off. Colour alone would be too quiet a signal — dim grey against a
-   * coloured word is easy to miss at a glance — so the current one is also
-   * weighted heavier, which is both what the eye catches first and a plain
-   * fact a test can assert.
-   */
-  stageBox: {
-    justifySelf: 'end',
-    display: 'flex',
-    alignItems: 'center',
-    gap: '2px',
-    fontSize: '0.82em',
-    whiteSpace: 'nowrap',
-    userSelect: 'none',
-  },
-  stage: {
-    padding: '1px 5px',
+    flex: '0 0 auto',
+    fontSize: '0.76em',
+    padding: '1px 6px',
     borderRadius: '4px',
-    cursor: 'pointer',
-    color: '#8b8f96',
-    background: 'transparent',
+    whiteSpace: 'nowrap',
+    color: UI_INK.accent,
+    border: '1px solid rgba(196, 181, 253, 0.32)',
+    background: 'rgba(196, 181, 253, 0.08)',
+    lineHeight: '1.4',
   },
-  /** The stage that is actually marked. */
-  stageOn: { fontWeight: '600' },
-  stageOnDiscuss: { color: '#f0abfc', background: 'rgba(240, 171, 252, 0.16)' },
-  stageOnCode: { color: '#fcd34d', background: 'rgba(252, 211, 77, 0.16)' },
-  stageOnCheck: { color: '#6ee7b7', background: 'rgba(110, 231, 183, 0.16)' },
+  statusPending: { color: UI_INK.warn, background: 'rgba(251, 191, 36, 0.14)' },
+  statusRunning: { color: UI_INK.ok, background: 'rgba(74, 222, 128, 0.14)' },
+  statusDone: { color: UI_INK.done, background: 'rgba(125, 211, 252, 0.14)' },
   empty: {
     padding: '18px 12px',
     opacity: '0.5',
     textAlign: 'center',
   },
-  footer: {
-    padding: '8px 14px',
-    fontSize: '0.8em',
-    opacity: '0.45',
-    borderTop: '1px solid rgba(255, 255, 255, 0.10)',
-  },
+  footer: Object.assign({}, OVERLAY.footer, {
+    padding: '10px 16px 11px',
+  }),
 }
 
 /**
  * Fit the panel to the configured size.
  *
- * The width is capped against the viewport, so a generous setting still fits
- * a narrow window; the height is stored in vh already, so it follows the
- * window instead of fighting it.
+ * The size is the configured one, capped against the viewport, so operations
+ * inside the window never change its outer shape; the list scrolls instead.
  * @param {Element} panel - the card inside the backdrop.
  * @returns {void}
  */
 function sizePanel(panel) {
   panel.style.width = 'min(' + settings.paletteWidth + 'px, 94vw)'
-  panel.style.maxHeight = settings.paletteHeight + 'vh'
+  panel.style.height = settings.paletteHeight + 'vh'
 }
 
 /**
@@ -633,13 +1356,12 @@ function tickClocks() {
   for (var i = 0; i < clocks.length; i++) {
     var clock = clocks[i]
     var elapsed = elapsedText(now - clock.since)
-    // The same shape the row was built with: the duration rides in the chip
-    // only once there is one to ride there, so a turn still inside its first
-    // minute keeps the plain state instead of a dangling separator.
-    var text = elapsed ? clock.label + ' · ' + elapsed : clock.label
-    if (clock.chip.textContent === text) continue
-    clock.chip.textContent = text
-    clock.chip.setAttribute('title', elapsed ? paletteText('elapsedFor') + ' ' + elapsed : clock.label)
+    // The state chip stays a bare status word; the duration lives in the time
+    // column. A turn inside its first minute keeps the plain relative time.
+    var text = elapsed ? paletteText('elapsedFor') + ' ' + elapsed : clock.when
+    if (!clock.meta || clock.meta.textContent === text) continue
+    clock.meta.textContent = text
+    clock.meta.setAttribute('title', text)
     grew = true
   }
   if (grew) fitColumns()
@@ -827,11 +1549,27 @@ function paletteHint() {
     ' · ' +
     settings.paletteStageKey +
     ' ' +
-    paletteText('paletteStage') +
+    paletteText('hintStageShort') +
     ' · ' +
     settings.paletteArchiveKey +
     ' ' +
     paletteText('archive') +
+    ' · ' +
+    settings.palettePinKey +
+    ' ' +
+    paletteText('pinned') +
+    ' · ' +
+    (settings.paletteSearchKey === ' ' ? 'Space' : settings.paletteSearchKey + '/Space') +
+    ' ' +
+    paletteText('search') +
+    ' · ' +
+    settings.paletteNewKey +
+    ' ' +
+    paletteText('newSession') +
+    ' · ' +
+    settings.paletteConfigKey +
+    ' ' +
+    paletteText('hintConfigShort') +
     ' · ' +
     keys.join('/') +
     ' ' +
@@ -969,7 +1707,8 @@ function paletteBlocks(pool) {
   // list under a heading that says "recent": the fallback below fired on a
   // day that was anything but quiet.
   for (var i = 0; i < pool.length; i++) {
-    if ((Number(pool[i].updatedAt) || 0) < cutoff) continue
+    var localAt = PALETTE.visibility ? Number(PALETTE.visibility.activity[pool[i].id]) || 0 : 0
+    if ((Number(pool[i].updatedAt) || 0) < cutoff && localAt < cutoff) continue
     fresh[pool[i].id] = true
     freshCount++
   }
@@ -1053,31 +1792,3187 @@ function revealMore() {
 }
 
 /**
+ * The rows one workspace shows: today's shown conversations plus the one on
+ * screen unless hidden, or the last content day's list while the restore view
+ * is up. Order stays the workspace's fixed order; older history is reached
+ * through search rather than this list.
+ * @param {object} group - one workspace group.
+ * @returns {Array<object>} visible rows in display order.
+ */
+function workspaceVisibleRows(group) {
+  var allRows = group.rows
+  if (!allRows.length) return []
+  var st = PALETTE.visibility || readVisibility()
+  var wanted = PALETTE.view === 'restore' ? idSet(prevIds(st)) : null
+  var hereId = hereIdNow()
+  var out = []
+  for (var r = 0; r < allRows.length; r++) {
+    if (rowInView(allRows[r], st, hereId, wanted)) out.push(allRows[r])
+  }
+  return out
+}
+
+/**
+ * Build an id lookup set.
+ * @param {Array<string>} ids - ids to include.
+ * @returns {object} id -> true.
+ */
+function idSet(ids) {
+  var set = Object.create(null)
+  for (var i = 0; i < ids.length; i++) set[ids[i]] = true
+  return set
+}
+
+/**
+ * Whether one conversation belongs in the current view: restore shows the
+ * previous content day's ids, today shows today's shown rows plus the
+ * conversation on screen; hidden rows are out of both.
+ * @param {object} row - session summary.
+ * @param {object} st - the visibility store.
+ * @param {string} hereId - the conversation on screen, or ''.
+ * @param {object|null} wanted - restore id set, or null for today's view.
+ * @returns {boolean} whether the row is in the view.
+ */
+function rowInView(row, st, hereId, wanted) {
+  if (visibilityHidden(st, row.id)) return false
+  if (wanted) return !!wanted[row.id]
+  return visibilityShown(st, row.id) || row.id === hereId
+}
+
+/**
+ * What a workspace heading says about the work inside it: waiting first,
+ * then in flight, read from the rows it is actually showing.
+ * @param {Array<object>} rows - the rows on screen for the workspace.
+ * @returns {string} the heading's status note, or '' when quiet.
+ */
+function workspaceAttentionInfo(rows) {
+  var mine = 0
+  var live = 0
+  for (var i = 0; i < rows.length; i++) {
+    var block = attentionOf(rows[i])
+    if (block === 'mine') mine++
+    else if (block === 'live') live++
+  }
+  var parts = []
+  if (mine) parts.push(mine + ' ' + paletteText('headMine'))
+  if (live) parts.push(live + ' ' + paletteText('headLive'))
+  return parts.join(' · ')
+}
+
+/**
+ * The movable workspace group a conversation belongs to, or null.
+ * @param {string} id - session id.
+ * @returns {object|null} the group.
+ */
+function workspaceGroupOfRow(id) {
+  for (var g = 0; g < PALETTE.groups.length; g++) {
+    var group = PALETTE.groups[g]
+    if (!group.key) continue
+    for (var r = 0; r < group.rows.length; r++) {
+      if (group.rows[r].id === id) return group
+    }
+  }
+  return null
+}
+
+/** Read the persisted workspace visibility filter. */
+function readHiddenWorkspaces() {
+  var map = Object.create(null)
+  try {
+    var raw = window.localStorage.getItem(SESSION_FILTER_KEY)
+    var parsed = raw ? JSON.parse(raw) : null
+    if (parsed && typeof parsed === 'object') {
+      for (var key in parsed) {
+        if (!Object.prototype.hasOwnProperty.call(parsed, key) || !Array.isArray(parsed[key])) continue
+        var ids = []
+        for (var i = 0; i < parsed[key].length; i++) {
+          if (typeof parsed[key][i] === 'string' && parsed[key][i]) ids.push(parsed[key][i])
+        }
+        map[key] = ids
+      }
+    }
+  } catch (error) {
+    /* an unreadable store means no filter */
+  }
+  return map
+}
+
+/** Persist the workspace visibility filter. */
+function persistHiddenWorkspaces() {
+  try {
+    window.localStorage.setItem(SESSION_FILTER_KEY, JSON.stringify(PALETTE.hiddenWorkspaces))
+  } catch (error) {
+    console.warn('[dsh-vim] could not persist the workspace filter', error)
+  }
+}
+
+/** Whether one workspace group is hidden by the reader's filter. */
+function workspaceHidden(group) {
+  if (!group || !group.account) return false
+  var held = PALETTE.hiddenWorkspaces[group.account]
+  if (!held) return false
+  var known = Object.create(null)
+  for (var i = 0; i < held.length; i++) known[held[i]] = true
+  var rows = Array.isArray(group.rows) ? group.rows : []
+  for (var r = 0; r < rows.length; r++) {
+    if (rows[r] && rows[r].id && !known[rows[r].id]) {
+      delete PALETTE.hiddenWorkspaces[group.account]
+      persistHiddenWorkspaces()
+      return false
+    }
+  }
+  return true
+}
+
+/**
+ * The session ids a workspace holds now, as the snapshot a hide remembers.
+ * @param {object} group - one workspace group.
+ * @returns {Array<string>} its session ids.
+ */
+function workspaceSessionIds(group) {
+  var ids = []
+  var rows = group && Array.isArray(group.rows) ? group.rows : []
+  for (var i = 0; i < rows.length; i++) {
+    if (!rows[i] || !rows[i].id || ids.indexOf(rows[i].id) >= 0) continue
+    ids.push(rows[i].id)
+  }
+  return ids
+}
+
+/** The id of the conversation currently on screen, or ''. */
+function hereIdNow() {
+  var here = currentSession()
+  return here ? here.id : ''
+}
+
+/**
+ * Whether search can reach one conversation: hidden rows and older history
+ * stay searchable, while a blank placeholder only when today's list holds it
+ * or it is the conversation on screen.
+ * @param {object} row - session summary.
+ * @param {object} st - the visibility store.
+ * @returns {boolean} whether the row may be searched.
+ */
+function rowSearchable(row, st) {
+  if (!row.blank) return true
+  if (row.id === hereIdNow()) return true
+  return !!st.items[row.id]
+}
+
+/**
+ * Whether one row enters the recency fallback's pool: hidden rows leave, and
+ * a blank row shows only while today's list holds it or it is on screen.
+ * @param {object} row - session summary.
+ * @param {object} st - the visibility store.
+ * @returns {boolean} whether the row is offered to the fallback.
+ */
+function rowVisibleLegacy(row, st) {
+  if (visibilityHidden(st, row.id)) return false
+  if (!row.blank) return true
+  return visibilityShown(st, row.id) || row.id === hereIdNow()
+}
+
+/** Hide one conversation from the list until it has new content. */
+function hideSessionRow(row) {
+  if (!row || !row.id) return false
+  var st = PALETTE.visibility || readVisibility()
+  hideInVisibility(st, row, Date.now())
+  PALETTE.visibility = st
+  refreshPalette()
+  return true
+}
+
+/** Record local activity on one conversation so it counts as today's content. */
+function touchSessionActivity(id) {
+  if (!id) return
+  var st = PALETTE.visibility || readVisibility()
+  touchVisibilityActivity(st, id, Date.now())
+  PALETTE.visibility = st
+}
+
+/**
+ * Rebuild the pool, the search pool and the workspace groups from the feed
+ * and the visibility store; answers the attention blocks of the shown pool.
+ * @returns {{grouped: boolean, blocks: object}} blocks for the drawn subset.
+ */
+function refreshVisibilityPools() {
+  var raw = conversationPool(true)
+  var st = syncVisibility(raw, Date.now())
+  PALETTE.visibility = st
+  var searchPool = []
+  for (var i = 0; i < raw.length; i++) {
+    if (rowSearchable(raw[i], st)) searchPool.push(raw[i])
+  }
+  PALETTE.searchPool = searchPool
+  var grouped = workspaceGroups(searchPool)
+  var pool = []
+  if (grouped) {
+    PALETTE.mode = 'workspace'
+    PALETTE.groups = grouped
+    var wanted = PALETTE.view === 'restore' ? idSet(prevIds(st)) : null
+    var hereId = hereIdNow()
+    for (var w = 0; w < searchPool.length; w++) {
+      if (rowInView(searchPool[w], st, hereId, wanted)) pool.push(searchPool[w])
+    }
+  } else {
+    PALETTE.mode = 'legacy'
+    PALETTE.groups = []
+    for (var l = 0; l < searchPool.length; l++) {
+      if (rowVisibleLegacy(searchPool[l], st)) pool.push(searchPool[l])
+    }
+  }
+  PALETTE.pool = pool
+  return { grouped: !!grouped, blocks: paletteBlocks(pool) }
+}
+
+/** The lower-cased search needle, or '' when the search box is empty. */
+function paletteQuery() {
+  return String(PALETTE.query || '').trim().toLowerCase()
+}
+
+/** Whether a conversation's title matches the search needle. */
+function titleMatches(row, needle) {
+  return String(row.displayTitle || '').toLowerCase().indexOf(needle) >= 0
+}
+
+/** Move the caret into the search box. */
+function focusPaletteSearch() {
+  if (PALETTE.searchInput && typeof PALETTE.searchInput.focus === 'function') {
+    PALETTE.searchInput.focus()
+  }
+}
+
+/** Clear the search text and restore the full list. */
+function clearPaletteQuery() {
+  PALETTE.query = ''
+  if (PALETTE.searchInput) PALETTE.searchInput.value = ''
+  refreshViewHoldingSelection()
+}
+
+/**
+ * Rebuild the rows after a view-only change (search or filter), keeping the
+ * cursor on the same conversation when it is still visible.
+ * @returns {void}
+ */
+function refreshViewHoldingSelection() {
+  if (!PALETTE.open) return
+  var current = selectedRow()
+  var id = current ? current.id : null
+  rebuildRows()
+  PALETTE.onMore = false
+  var index = 0
+  if (id) {
+    for (var i = 0; i < PALETTE.rows.length; i++) {
+      if (PALETTE.rows[i].id === id) {
+        index = i
+        break
+      }
+    }
+  }
+  PALETTE.index = PALETTE.rows.length ? Math.min(index, PALETTE.rows.length - 1) : 0
+  renderPalette()
+}
+
+/** Toggle one workspace between shown and hidden, and re-filter. */
+function toggleWorkspaceFilter(group) {
+  if (!group || !group.account) return false
+  if (PALETTE.hiddenWorkspaces[group.account]) delete PALETTE.hiddenWorkspaces[group.account]
+  else PALETTE.hiddenWorkspaces[group.account] = workspaceSessionIds(group)
+  persistHiddenWorkspaces()
+  refreshViewHoldingSelection()
+  renderConfig()
+  return true
+}
+
+/** The workspaces the configuration window lists, in their host order. */
+function configurableWorkspaces() {
+  var movable = []
+  for (var i = 0; i < PALETTE.groups.length; i++) {
+    var group = PALETTE.groups[i]
+    if (!group.account) continue
+    movable.push(group)
+  }
+  return movable
+}
+
+/** The lower-cased configuration search needle, or '' when empty. */
+function configQuery() {
+  return String(PALETTE.config.query || '').trim().toLowerCase()
+}
+
+/** The configuration rows matching the current search, in host order. */
+function configMatchedWorkspaces() {
+  var all = configurableWorkspaces()
+  var needle = configQuery()
+  if (!needle) return all
+  return all.filter(function (group) {
+    return String(group.label || '').toLowerCase().indexOf(needle) >= 0
+  })
+}
+
+/**
+ * Check or uncheck every workspace row the configuration window currently
+ * lists, so a search narrows what Select all / Clear applies to.
+ * @param {boolean} show - true checks (shows), false clears (hides).
+ * @returns {boolean} whether anything changed.
+ */
+function setConfigVisibility(show) {
+  var targets = configMatchedWorkspaces()
+  if (!targets.length) return false
+  var changed = false
+  for (var i = 0; i < targets.length; i++) {
+    var account = targets[i].account
+    var hidden = !!PALETTE.hiddenWorkspaces[account]
+    if (show && hidden) {
+      delete PALETTE.hiddenWorkspaces[account]
+      changed = true
+    } else if (!show && !hidden) {
+      PALETTE.hiddenWorkspaces[account] = workspaceSessionIds(targets[i])
+      changed = true
+    }
+  }
+  if (!changed) return false
+  persistHiddenWorkspaces()
+  refreshViewHoldingSelection()
+  renderConfig()
+  return true
+}
+
+/** One bordered square button of the configuration window. */
+function buildConfigMove(group, at, count, delta) {
+  var button = document.createElement('span')
+  Object.assign(button.style, PALETTE_UI.configMove)
+  var enabled = delta < 0 ? at > 0 : at < count - 1
+  if (!enabled) Object.assign(button.style, PALETTE_UI.configMoveOff)
+  button.textContent = delta < 0 ? '↑' : '↓'
+  var label = paletteText(delta < 0 ? 'workspaceMoveUp' : 'workspaceMoveDown')
+  button.setAttribute('data-role', delta < 0 ? 'config-up' : 'config-down')
+  button.setAttribute('title', label)
+  button.setAttribute('aria-label', label)
+  if (enabled) {
+    button.addEventListener('mousedown', function (ev) {
+      ev.preventDefault()
+      ev.stopPropagation()
+      moveWorkspaceByKey(group.key, delta)
+    })
+  }
+  return button
+}
+
+/** Redraw the configuration window's workspace list. */
+function renderConfig() {
+  var cfg = PALETTE.config
+  if (!cfg || !cfg.open || !cfg.list) return
+  cfg.dropNode = null
+  cfg.list.textContent = ''
+  var all = configurableWorkspaces()
+  var groups = configMatchedWorkspaces()
+  if (!all.length || !groups.length) {
+    var empty = document.createElement('div')
+    Object.assign(empty.style, PALETTE_UI.empty)
+    empty.textContent = paletteText(all.length ? 'configNoMatch' : 'configEmpty')
+    cfg.list.appendChild(empty)
+    return
+  }
+  for (var i = 0; i < groups.length; i++) {
+    ;(function (group, at) {
+      var hidden = workspaceHidden(group)
+      var row = document.createElement('div')
+      Object.assign(row.style, PALETTE_UI.configRow)
+      row.setAttribute('data-role', 'config-row')
+      row.setAttribute('data-workspace-id', group.key)
+      if (cfg.dragKey === group.key) Object.assign(row.style, PALETTE_UI.configRowDragging)
+      var toggle = document.createElement('span')
+      Object.assign(toggle.style, PALETTE_UI.configToggle)
+      if (hidden) Object.assign(toggle.style, PALETTE_UI.configToggleOff)
+      toggle.textContent = hidden ? '' : '✓'
+      toggle.setAttribute('data-role', 'config-toggle')
+      toggle.setAttribute('aria-pressed', hidden ? 'false' : 'true')
+      toggle.setAttribute('title', paletteText(hidden ? 'configShow' : 'configHide'))
+      toggle.addEventListener('mousedown', function (ev) {
+        ev.preventDefault()
+        ev.stopPropagation()
+        toggleWorkspaceFilter(group)
+      })
+      var name = document.createElement('span')
+      Object.assign(name.style, PALETTE_UI.configName)
+      if (hidden) Object.assign(name.style, PALETTE_UI.configNameOff)
+      name.textContent = group.label
+      name.setAttribute('title', group.label)
+      row.appendChild(toggle)
+      if (group.key) {
+        var grip = document.createElement('span')
+        Object.assign(grip.style, PALETTE_UI.configGrip)
+        grip.textContent = '⋮⋮'
+        grip.setAttribute('title', paletteText('configDragHint'))
+        grip.setAttribute('aria-hidden', 'true')
+        row.appendChild(grip)
+      }
+      row.appendChild(name)
+      if (group.key) {
+        row.setAttribute('draggable', 'true')
+        row.style.cursor = 'grab'
+        wireConfigDrag(row, group)
+        row.appendChild(buildConfigMove(group, all.indexOf(group), all.length, -1))
+        row.appendChild(buildConfigMove(group, all.indexOf(group), all.length, 1))
+      }
+      cfg.list.appendChild(row)
+    })(groups[i], i)
+  }
+}
+
+/** Put a transient sentence in the configuration window's status line. */
+function setConfigStatus(text) {
+  if (PALETTE.config.open && PALETTE.config.status) PALETTE.config.status.textContent = text
+}
+
+/** Clear the insertion marker drawn while a configuration row is dragged. */
+function clearConfigDropMark() {
+  var cfg = PALETTE.config
+  if (cfg.dropNode) {
+    cfg.dropNode.style.boxShadow = ''
+    cfg.dropNode.removeAttribute('data-drop')
+  }
+  cfg.dropNode = null
+}
+
+/** Mark one configuration row as the place the dragged row will land. */
+function markConfigDrop(row, after) {
+  var cfg = PALETTE.config
+  if (cfg.dropNode && cfg.dropNode !== row) {
+    cfg.dropNode.style.boxShadow = ''
+    cfg.dropNode.removeAttribute('data-drop')
+  }
+  cfg.dropNode = row
+  row.setAttribute('data-drop', after ? 'after' : 'before')
+  row.style.boxShadow = after
+    ? 'inset 0 -2px 0 rgba(196, 181, 253, 0.75)'
+    : 'inset 0 2px 0 rgba(196, 181, 253, 0.75)'
+}
+
+/**
+ * Wire pointer drag reordering onto one configuration row.
+ *
+ * A drop moves the dragged workspace straight to the spot the pointer showed
+ * (before or after the row under it), so any distance is one gesture instead
+ * of a run of up/down presses.
+ * @param {Element} row - the configuration row element.
+ * @param {object} group - the workspace group it stands for.
+ * @returns {void}
+ */
+function wireConfigDrag(row, group) {
+  row.addEventListener('dragstart', function (ev) {
+    PALETTE.config.dragKey = group.key
+    Object.assign(row.style, PALETTE_UI.configRowDragging)
+    if (ev.dataTransfer) {
+      try {
+        ev.dataTransfer.effectAllowed = 'move'
+        ev.dataTransfer.setData('text/plain', group.key)
+      } catch (error) {
+        /* a host that refuses the transfer still gets the in-memory key */
+      }
+    }
+  })
+  row.addEventListener('dragend', function () {
+    PALETTE.config.dragKey = ''
+    clearConfigDropMark()
+    renderConfig()
+  })
+  row.addEventListener('dragover', function (ev) {
+    var dragKey = PALETTE.config.dragKey
+    if (!dragKey || dragKey === group.key) return
+    if (typeof ev.preventDefault === 'function') ev.preventDefault()
+    if (ev.dataTransfer) ev.dataTransfer.dropEffect = 'move'
+    var rect = typeof row.getBoundingClientRect === 'function'
+      ? row.getBoundingClientRect()
+      : { top: 0, height: 0 }
+    var after = Number(ev.clientY) > rect.top + rect.height / 2
+    markConfigDrop(row, after)
+  })
+  row.addEventListener('drop', function (ev) {
+    var dragKey = PALETTE.config.dragKey
+    if (!dragKey || dragKey === group.key) return
+    if (typeof ev.preventDefault === 'function') ev.preventDefault()
+    if (typeof ev.stopPropagation === 'function') ev.stopPropagation()
+    var rect = typeof row.getBoundingClientRect === 'function'
+      ? row.getBoundingClientRect()
+      : { top: 0, height: 0 }
+    var after = Number(ev.clientY) > rect.top + rect.height / 2
+    PALETTE.config.dragKey = ''
+    clearConfigDropMark()
+    dropConfigWorkspace(dragKey, group.key, after)
+    renderConfig()
+  })
+}
+
+/**
+ * Move a workspace to the position a drop picked, using one host call.
+ * @param {string} dragKey - the workspace being dragged.
+ * @param {string} targetKey - the row it was dropped on.
+ * @param {boolean} after - true to land below the target row.
+ * @returns {boolean} whether a move was requested.
+ */
+function dropConfigWorkspace(dragKey, targetKey, after) {
+  var keys = []
+  for (var i = 0; i < PALETTE.groups.length; i++) {
+    if (PALETTE.groups[i].key) keys.push(PALETTE.groups[i].key)
+  }
+  if (keys.indexOf(dragKey) < 0 || keys.indexOf(targetKey) < 0 || dragKey === targetKey) return false
+  var without = keys.filter(function (key) {
+    return key !== dragKey
+  })
+  without.splice(without.indexOf(targetKey) + (after ? 1 : 0), 0, dragKey)
+  if (without.join('\u0001') === keys.join('\u0001')) return false
+  var at = without.indexOf(dragKey)
+  var beforeId = at < without.length - 1 ? without[at + 1] : undefined
+  return requestWorkspaceMove(dragKey, beforeId)
+}
+
+/** Open the separate configuration window over the task window. */
+function openPaletteConfig() {
+  if (!PALETTE.open || PALETTE.config.open) return false
+  if (PALETTE.mode !== 'workspace' || !PALETTE.host) return false
+  if (PALETTE.searchInput && typeof PALETTE.searchInput.blur === 'function') PALETTE.searchInput.blur()
+  var overlay = document.createElement('div')
+  Object.assign(overlay.style, PALETTE_UI.configOverlay)
+  overlay.setAttribute('data-role', 'palette-config')
+  overlay.addEventListener('mousedown', function (ev) {
+    ev.preventDefault()
+    ev.stopPropagation()
+    if (ev.target === overlay) closePaletteConfig()
+  })
+  var panel = document.createElement('div')
+  Object.assign(panel.style, PALETTE_UI.configPanel)
+  panel.className = 'dshv-window'
+  panel.style.fontSize = (settings.paletteFont + 1) + 'px'
+  panel.setAttribute('role', 'dialog')
+  panel.setAttribute('aria-label', paletteText('configTitle'))
+  panel.addEventListener('mousedown', function (ev) {
+    ev.stopPropagation()
+  })
+  var header = document.createElement('div')
+  Object.assign(header.style, PALETTE_UI.configHeader)
+  var title = document.createElement('span')
+  Object.assign(title.style, PALETTE_UI.configTitle)
+  title.textContent = paletteText('configTitle')
+  var close = document.createElement('span')
+  Object.assign(close.style, PALETTE_UI.headerButton)
+  close.style.marginLeft = '0'
+  close.textContent = '×'
+  close.setAttribute('data-role', 'config-close')
+  close.setAttribute('title', paletteText('configClose'))
+  close.setAttribute('aria-label', paletteText('configClose'))
+  close.addEventListener('mousedown', function (ev) {
+    ev.preventDefault()
+    ev.stopPropagation()
+    closePaletteConfig()
+  })
+  header.appendChild(title)
+  header.appendChild(close)
+  var hint = document.createElement('div')
+  Object.assign(hint.style, PALETTE_UI.configHint)
+  hint.textContent = paletteText('configHint')
+  var searchWrap = document.createElement('div')
+  Object.assign(searchWrap.style, PALETTE_UI.configSearchWrap)
+  var search = document.createElement('input')
+  search.type = 'text'
+  Object.assign(search.style, PALETTE_UI.searchInput)
+  search.style.fontSize = '0.9em'
+  search.style.padding = '6px 10px'
+  search.setAttribute('placeholder', paletteText('configSearchPlaceholder'))
+  search.setAttribute('aria-label', paletteText('configSearchPlaceholder'))
+  search.setAttribute('data-role', 'config-search')
+  search.value = ''
+  search.addEventListener('input', function () {
+    PALETTE.config.query = String(search.value || '')
+    renderConfig()
+  })
+  search.addEventListener('keydown', function (ev) {
+    ev.stopPropagation()
+    if (ev.key === 'Escape') {
+      ev.preventDefault()
+      if (String(search.value || '')) {
+        search.value = ''
+        PALETTE.config.query = ''
+        renderConfig()
+      } else {
+        closePaletteConfig()
+      }
+    } else if (ev.key === 'Enter') {
+      ev.preventDefault()
+    }
+  })
+  search.addEventListener('mousedown', function (ev) {
+    ev.stopPropagation()
+  })
+  searchWrap.appendChild(search)
+  var list = document.createElement('div')
+  Object.assign(list.style, PALETTE_UI.configList)
+  list.setAttribute('data-role', 'config-list')
+  list.addEventListener('dragover', function (ev) {
+    if (!PALETTE.config.dragKey || ev.target !== list) return
+    if (typeof ev.preventDefault === 'function') ev.preventDefault()
+    var rows = list.children
+    for (var i = rows.length - 1; i >= 0; i--) {
+      var id = rows[i].getAttribute && rows[i].getAttribute('data-workspace-id')
+      if (id) {
+        markConfigDrop(rows[i], true)
+        return
+      }
+    }
+  })
+  list.addEventListener('drop', function (ev) {
+    var dragKey = PALETTE.config.dragKey
+    if (!dragKey || ev.target !== list) return
+    if (typeof ev.preventDefault === 'function') ev.preventDefault()
+    var keys = []
+    for (var i = 0; i < PALETTE.groups.length; i++) {
+      if (PALETTE.groups[i].key) keys.push(PALETTE.groups[i].key)
+    }
+    var last = keys[keys.length - 1]
+    PALETTE.config.dragKey = ''
+    clearConfigDropMark()
+    if (last) dropConfigWorkspace(dragKey, last, true)
+    renderConfig()
+  })
+  var footer = document.createElement('div')
+  Object.assign(footer.style, PALETTE_UI.configFooter)
+  var status = document.createElement('span')
+  Object.assign(status.style, PALETTE_UI.configStatus)
+  status.setAttribute('data-role', 'config-status')
+  var selectAll = document.createElement('span')
+  Object.assign(selectAll.style, PALETTE_UI.configButton)
+  selectAll.textContent = paletteText('configSelectAll')
+  selectAll.setAttribute('data-role', 'config-select-all')
+  selectAll.addEventListener('mousedown', function (ev) {
+    ev.preventDefault()
+    ev.stopPropagation()
+    setConfigVisibility(true)
+  })
+  var clearAll = document.createElement('span')
+  Object.assign(clearAll.style, PALETTE_UI.configButton)
+  clearAll.textContent = paletteText('configClear')
+  clearAll.setAttribute('data-role', 'config-clear')
+  clearAll.addEventListener('mousedown', function (ev) {
+    ev.preventDefault()
+    ev.stopPropagation()
+    setConfigVisibility(false)
+  })
+  var done = document.createElement('span')
+  Object.assign(done.style, PALETTE_UI.configButton, PALETTE_UI.configButtonPrimary)
+  done.textContent = paletteText('configDone')
+  done.setAttribute('data-role', 'config-done')
+  done.addEventListener('mousedown', function (ev) {
+    ev.preventDefault()
+    ev.stopPropagation()
+    closePaletteConfig()
+  })
+  footer.appendChild(status)
+  footer.appendChild(selectAll)
+  footer.appendChild(clearAll)
+  footer.appendChild(done)
+  panel.appendChild(header)
+  panel.appendChild(hint)
+  panel.appendChild(searchWrap)
+  panel.appendChild(list)
+  panel.appendChild(footer)
+  overlay.appendChild(panel)
+  PALETTE.host.appendChild(overlay)
+  PALETTE.config = { open: true, host: overlay, panel: panel, list: list, status: status, query: '', dragKey: '', dropNode: null }
+  renderConfig()
+  return true
+}
+
+/** Close the configuration window, leaving the task window open. */
+function closePaletteConfig() {
+  var cfg = PALETTE.config
+  if (!cfg || !cfg.open) return false
+  if (cfg.host && cfg.host.parentNode) cfg.host.parentNode.removeChild(cfg.host)
+  PALETTE.config = { open: false, host: null, panel: null, list: null, status: null, query: '', dragKey: '', dropNode: null }
+  return true
+}
+
+/** The needs popup's closed shape. */
+function closedRequirements() {
+  return { open: false, title: null, list: null, input: null, status: null, start: null, continueButton: null, undoButton: null, selectAll: null, count: null, workspaceKey: '', label: '', selected: Object.create(null), editing: '', editInput: null, editWorkspace: null, busy: false, notice: '', active: -1, undo: null, rowNodes: [] }
+}
+
+/** One line of a needs field, in pixels. */
+var REQUIREMENT_LINE_PX = 20
+
+/** The vertical padding of a needs field, each side, in pixels. */
+var REQUIREMENT_PAD_PX = 6
+
+/** The top and bottom border of a needs field together, in pixels. */
+var REQUIREMENT_BORDER_PX = 2
+
+/** The most lines a needs field grows to before it scrolls. */
+var REQUIREMENT_MAX_ROWS = 8
+
+/** Half-widths one line of the needs field holds; CJK counts double. */
+var REQUIREMENT_HALF_COLS = 56
+
+/**
+ * How many lines a needs field needs for what it holds.
+ * @param {string} text - the field's value.
+ * @returns {number} row count clamped to the field's range.
+ */
+function requirementEditorRows(text) {
+  var value = String(text === undefined || text === null ? '' : text)
+  var lines = value.split('\n')
+  var rows = 0
+  for (var i = 0; i < lines.length; i++) {
+    var wide = 0
+    for (var c = 0; c < lines[i].length; c++) {
+      wide += lines[i].charCodeAt(c) > 0x2e80 ? 2 : 1
+    }
+    rows += Math.max(1, Math.ceil(wide / REQUIREMENT_HALF_COLS))
+  }
+  return Math.min(REQUIREMENT_MAX_ROWS, Math.max(1, rows))
+}
+
+/**
+ * Measure what a needs field's contents actually need vertically, or 0 when
+ * the box has no layout yet (detached, or a stand-in without layout).
+ * @param {Element} node - the textarea.
+ * @returns {number} the scroll height in pixels, or 0.
+ */
+function requirementEditorMeasured(node) {
+  if (!node || typeof node.scrollHeight !== 'number') return 0
+  var previousHeight = node.style.height
+  var previousRows = node.getAttribute('rows')
+  node.style.height = 'auto'
+  node.setAttribute('rows', '1')
+  var measured = node.scrollHeight
+  node.style.height = previousHeight === undefined ? '' : previousHeight
+  if (previousRows === null) node.removeAttribute('rows')
+  else node.setAttribute('rows', previousRows)
+  return measured > 0 ? measured : 0
+}
+
+/**
+ * Size one needs field to its contents vertically, keeping its width.
+ * The measured content height is used whenever the box is laid out; the
+ * character estimate only stands in when there is no layout to read.
+ * @param {Element} node - the textarea.
+ * @returns {void}
+ */
+function fitRequirementEditor(node) {
+  if (!node) return
+  var rows = requirementEditorRows(node.value)
+  node.setAttribute('rows', String(rows))
+  var maxHeight = REQUIREMENT_MAX_ROWS * REQUIREMENT_LINE_PX + REQUIREMENT_PAD_PX * 2 + REQUIREMENT_BORDER_PX
+  var measured = requirementEditorMeasured(node)
+  var height = measured > 0
+    ? measured + REQUIREMENT_BORDER_PX
+    : rows * REQUIREMENT_LINE_PX + REQUIREMENT_PAD_PX * 2 + REQUIREMENT_BORDER_PX
+  node.style.height = Math.min(maxHeight, height) + 'px'
+  node.style.overflowY = height > maxHeight ? 'auto' : 'hidden'
+}
+
+/**
+ * Build the needs pane of the implement window: the add field, the list and
+ * the footer with undo and the start button.
+ * @returns {object} the pane element and its named nodes.
+ */
+function buildRequirementsPane() {
+  var main = document.createElement('div')
+  Object.assign(main.style, PALETTE_UI.reqMain)
+  main.setAttribute('data-role', 'requirements')
+  var inputRow = document.createElement('div')
+  Object.assign(inputRow.style, PALETTE_UI.reqInputRow)
+  var input = document.createElement('textarea')
+  Object.assign(input.style, PALETTE_UI.reqInput)
+  input.setAttribute('rows', '1')
+  input.setAttribute('placeholder', paletteText('requirementsPlaceholder'))
+  input.setAttribute('aria-label', paletteText('requirementsPlaceholder'))
+  input.setAttribute('data-role', 'requirement-input')
+  input.value = ''
+  input.addEventListener('input', function () {
+    fitRequirementEditor(input)
+  })
+  input.addEventListener('keydown', function (ev) {
+    ev.stopPropagation()
+    var key = ev.key ? ev.key.toLowerCase() : ''
+    if (IMPLEMENT_PICK.targeting) {
+      ev.preventDefault()
+      handleImplementTargetKey(key)
+      return
+    }
+    if (ev.key === 'Enter' && !ev.shiftKey) {
+      ev.preventDefault()
+      submitRequirementInput()
+    } else if (ev.key === 'Escape') {
+      ev.preventDefault()
+      closeImplementWindow()
+    } else if (ev.key === ' ' && String(input.value || '') === '') {
+      ev.preventDefault()
+      leaveImplementInput()
+    }
+  })
+  input.addEventListener('mousedown', function (ev) {
+    ev.stopPropagation()
+  })
+  fitRequirementEditor(input)
+  var add = document.createElement('span')
+  Object.assign(add.style, PALETTE_UI.configButton)
+  add.style.padding = '7px 14px'
+  add.textContent = paletteText('requirementsAdd')
+  add.setAttribute('role', 'button')
+  add.setAttribute('data-role', 'requirement-add')
+  add.addEventListener('mousedown', function (ev) {
+    ev.preventDefault()
+    ev.stopPropagation()
+    submitRequirementInput()
+  })
+  inputRow.appendChild(input)
+  inputRow.appendChild(add)
+  var list = document.createElement('div')
+  Object.assign(list.style, PALETTE_UI.configList)
+  list.setAttribute('data-role', 'requirement-list')
+  var footer = document.createElement('div')
+  Object.assign(footer.style, PALETTE_UI.configFooter)
+  var status = document.createElement('span')
+  Object.assign(status.style, PALETTE_UI.configStatus)
+  status.setAttribute('data-role', 'requirement-status')
+  var selectAll = document.createElement('span')
+  Object.assign(selectAll.style, PALETTE_UI.reqAction)
+  selectAll.textContent = paletteText('requirementsSelectAll')
+  selectAll.setAttribute('role', 'button')
+  selectAll.setAttribute('data-role', 'requirement-select-all')
+  selectAll.style.display = 'none'
+  selectAll.addEventListener('mousedown', function (ev) {
+    ev.preventDefault()
+    ev.stopPropagation()
+    toggleRequirementSelectAll()
+  })
+  var undoButton = document.createElement('span')
+  Object.assign(undoButton.style, PALETTE_UI.reqUndo)
+  undoButton.textContent = paletteText('requirementsUndo')
+  undoButton.setAttribute('role', 'button')
+  undoButton.setAttribute('title', paletteText('requirementsUndoHint'))
+  undoButton.setAttribute('aria-label', paletteText('requirementsUndoHint'))
+  undoButton.setAttribute('data-role', 'requirement-undo')
+  undoButton.style.display = 'none'
+  undoButton.addEventListener('mousedown', function (ev) {
+    ev.preventDefault()
+    ev.stopPropagation()
+    undoRequirementRemoval()
+  })
+  var start = document.createElement('span')
+  Object.assign(start.style, PALETTE_UI.reqPrimary)
+  start.textContent = paletteText('requirementsStart')
+  start.setAttribute('role', 'button')
+  start.setAttribute('data-role', 'requirement-start')
+  start.addEventListener('mousedown', function (ev) {
+    ev.preventDefault()
+    ev.stopPropagation()
+    startRequirementsSession()
+  })
+  var continueButton = document.createElement('span')
+  Object.assign(continueButton.style, PALETTE_UI.reqAction)
+  continueButton.textContent = paletteText('requirementsContinue')
+  continueButton.setAttribute('role', 'button')
+  continueButton.setAttribute('title', paletteText('requirementsContinueHint'))
+  continueButton.setAttribute('aria-label', paletteText('requirementsContinueHint'))
+  continueButton.setAttribute('data-role', 'requirement-continue')
+  continueButton.addEventListener('mousedown', function (ev) {
+    ev.preventDefault()
+    ev.stopPropagation()
+    beginContinueRequirements()
+  })
+  footer.appendChild(status)
+  footer.appendChild(selectAll)
+  footer.appendChild(undoButton)
+  footer.appendChild(continueButton)
+  footer.appendChild(start)
+  main.appendChild(inputRow)
+  main.appendChild(list)
+  main.appendChild(footer)
+  return { main: main, input: input, list: list, status: status, selectAll: selectAll, undoButton: undoButton, continueButton: continueButton, start: start }
+}
+
+/**
+ * Split the stored points into the two groups the popup shows: open points
+ * first, then the ones that started a conversation.
+ * @param {Array<object>} items - stored points in their own order.
+ * @returns {{open: Array<object>, done: Array<object>, flat: Array<object>}} the split.
+ */
+function groupRequirements(items) {
+  var open = []
+  var done = []
+  for (var i = 0; i < items.length; i++) {
+    if (items[i].done === true && items[i].sessionId) done.push(items[i])
+    else open.push(items[i])
+  }
+  return { open: open, done: done, flat: open.concat(done) }
+}
+
+/** How many open points one workspace still has. */
+function pendingRequirementCount(workspaceKey) {
+  return groupRequirements(requirementsOf(workspaceKey)).open.length
+}
+
+/** Paint the needs list, footer notice and start button from state. */
+function renderRequirements() {
+  var req = PALETTE.requirements
+  if (!req || !req.open || !req.list) return
+  req.list.textContent = ''
+  req.editInput = null
+  req.editWorkspace = null
+  req.rowNodes = []
+  var group = groupRequirements(requirementsOf(req.workspaceKey))
+  var open = group.open
+  var done = group.done
+  var flat = group.flat
+  var selectedIds = Object.create(null)
+  for (var s = 0; s < open.length; s++) selectedIds[open[s].id] = true
+  for (var key in req.selected) {
+    if (!Object.prototype.hasOwnProperty.call(req.selected, key)) continue
+    if (!selectedIds[key]) delete req.selected[key]
+  }
+  if (req.active >= flat.length) req.active = flat.length - 1
+  if (req.active < -1) req.active = -1
+  if (!flat.length) {
+    var empty = document.createElement('div')
+    Object.assign(empty.style, PALETTE_UI.empty)
+    empty.textContent = paletteText('requirementsEmpty')
+    req.list.appendChild(empty)
+  } else {
+    if (open.length) {
+      req.list.appendChild(buildRequirementSection(paletteText('requirementsPending')))
+      for (var i = 0; i < open.length; i++) {
+        var openRow = buildRequirementRow(req, open[i], i, req.active === i)
+        req.list.appendChild(openRow)
+        req.rowNodes[i] = openRow
+      }
+    }
+    if (done.length) {
+      req.list.appendChild(buildRequirementSection(paletteText('requirementsDoneSection')))
+      for (var d = 0; d < done.length; d++) {
+        var at = open.length + d
+        var doneRow = buildRequirementRow(req, done[d], at, req.active === at)
+        req.list.appendChild(doneRow)
+        req.rowNodes[at] = doneRow
+      }
+    }
+  }
+  var picked = 0
+  for (var j = 0; j < open.length; j++) {
+    if (req.selected[open[j].id]) picked++
+  }
+  if (req.title) {
+    var targetTitle = IMPLEMENT_PICK.targetKind === 'session' ? 'implementSessionTitle' : 'implementTargetTitle'
+    req.title.textContent = IMPLEMENT_PICK.targeting
+      ? paletteText(targetTitle)
+      : paletteText('implementTitle') + (req.label ? ' · ' + String(req.label) : '')
+  }
+  if (req.count) {
+    req.count.textContent = paletteText('requirementsPending') + ' ' + open.length
+      + ' · ' + paletteText('requirementsDoneSection') + ' ' + done.length
+  }
+  if (req.status) {
+    if (IMPLEMENT_PICK.targeting) {
+      var targetHint = IMPLEMENT_PICK.targetKind === 'session' ? 'implementHintSession' : 'implementHintTarget'
+      req.status.textContent = IMPLEMENT_PICK.busy
+        ? paletteText('requirementsBusy')
+        : IMPLEMENT_PICK.notice || paletteText(targetHint)
+    } else if (req.busy) req.status.textContent = paletteText('requirementsBusy')
+    else if (req.notice) req.status.textContent = req.notice
+    else if (req.undo) req.status.textContent = paletteText('requirementsDeleted') + shortRequirementText(req.undo.item.text)
+    else {
+      var zone = IMPLEMENT_PICK.zone
+      req.status.textContent = paletteText(zone === 'rail' ? 'requirementsHintRail' : zone === 'input' ? 'requirementsHintInput' : 'requirementsHint')
+    }
+  }
+  if (req.selectAll) {
+    var allPicked = open.length > 0 && picked === open.length
+    req.selectAll.textContent = paletteText(allPicked ? 'requirementsDeselectAll' : 'requirementsSelectAll')
+    req.selectAll.setAttribute('title', req.selectAll.textContent)
+    req.selectAll.setAttribute('aria-label', req.selectAll.textContent)
+    req.selectAll.style.display = open.length && !IMPLEMENT_PICK.targeting ? '' : 'none'
+    req.selectAll.style.opacity = req.busy ? '0.6' : ''
+    req.selectAll.style.pointerEvents = req.busy ? 'none' : ''
+  }
+  if (req.undoButton) {
+    req.undoButton.style.display = req.undo ? '' : 'none'
+    req.undoButton.setAttribute('aria-hidden', req.undo ? 'false' : 'true')
+  }
+  if (req.continueButton) {
+    req.continueButton.style.display = open.length && !IMPLEMENT_PICK.targeting ? '' : 'none'
+    req.continueButton.style.opacity = req.busy ? '0.6' : ''
+    req.continueButton.style.pointerEvents = req.busy ? 'none' : ''
+  }
+  if (req.start) {
+    req.start.textContent = paletteText('requirementsStart') + (picked ? ' · ' + picked : '')
+    var startOff = req.busy || IMPLEMENT_PICK.targeting
+    req.start.style.opacity = startOff ? '0.6' : ''
+    req.start.style.pointerEvents = startOff ? 'none' : ''
+  }
+  if (IMPLEMENT_PICK.zone === 'pick' && !IMPLEMENT_PICK.targeting && req.active >= 0 && req.rowNodes[req.active] && typeof req.rowNodes[req.active].focus === 'function') {
+    req.rowNodes[req.active].focus()
+  }
+}
+
+/**
+ * Trim a point's words to a short one-line form for the footer.
+ * @param {string} text - the point's text.
+ * @returns {string} at most 24 characters, ellipsised.
+ */
+function shortRequirementText(text) {
+  var oneLine = String(text || '').replace(/\s+/g, ' ').trim()
+  return oneLine.length > 24 ? oneLine.slice(0, 24) + '…' : oneLine
+}
+
+/**
+ * One group heading in the needs list.
+ * @param {string} label - the heading.
+ * @returns {Element} the heading.
+ */
+function buildRequirementSection(label) {
+  var head = document.createElement('div')
+  Object.assign(head.style, PALETTE_UI.reqSection)
+  head.setAttribute('data-role', 'requirement-section')
+  head.textContent = label
+  return head
+}
+
+/**
+ * One point's row in the needs popup.
+ * @param {object} req - the popup state.
+ * @param {object} item - one stored point.
+ * @param {number} index - its place in the displayed list.
+ * @param {boolean} active - whether the keyboard cursor is on it.
+ * @returns {Element} the row.
+ */
+function buildRequirementRow(req, item, index, active) {
+  if (req.editing === item.id) return buildRequirementEditorRow(req, item)
+  var done = item.done === true && !!item.sessionId
+  var row = document.createElement('div')
+  Object.assign(row.style, PALETTE_UI.reqRow)
+  if (done) Object.assign(row.style, PALETTE_UI.reqRowDone)
+  if (active) Object.assign(row.style, PALETTE_UI.reqRowActive)
+  row.setAttribute('data-role', 'requirement-row')
+  row.setAttribute('data-requirement-id', item.id)
+  row.setAttribute('tabindex', '-1')
+  if (done) row.setAttribute('data-done', 'true')
+  if (active) row.setAttribute('data-active', 'true')
+  row.addEventListener('click', function (ev) {
+    if (ev && typeof ev.preventDefault === 'function') ev.preventDefault()
+    if (ev && typeof ev.stopPropagation === 'function') ev.stopPropagation()
+    if (ev && ev.target && typeof ev.target.closest === 'function'
+      && ev.target.closest('[data-role="requirement-edit"],[data-role="requirement-delete"],[data-role="requirement-jump"],[data-role="requirement-reopen"]')) return
+    IMPLEMENT_PICK.zone = 'pick'
+    req.active = index
+    if (!done) toggleRequirementSelection(item.id)
+    else renderRequirements()
+  })
+  if (done) {
+    var mark = document.createElement('span')
+    Object.assign(mark.style, PALETTE_UI.reqDoneMark)
+    mark.textContent = '✓'
+    mark.setAttribute('title', paletteText('requirementsDoneSection'))
+    mark.setAttribute('aria-hidden', 'true')
+    mark.setAttribute('data-role', 'requirement-done-mark')
+    row.appendChild(mark)
+  } else {
+    var check = document.createElement('span')
+    Object.assign(check.style, PALETTE_UI.reqCheck)
+    var ticked = !!req.selected[item.id]
+    if (!ticked) Object.assign(check.style, PALETTE_UI.reqCheckOff)
+    check.textContent = ticked ? '✓' : ''
+    check.setAttribute('role', 'checkbox')
+    check.setAttribute('aria-checked', ticked ? 'true' : 'false')
+    check.setAttribute('aria-label', paletteText('requirementsCheck'))
+    check.setAttribute('data-role', 'requirement-check')
+    row.appendChild(check)
+  }
+  var text = document.createElement('span')
+  Object.assign(text.style, PALETTE_UI.reqText)
+  if (done) Object.assign(text.style, PALETTE_UI.reqTextDone)
+  text.textContent = item.text
+  text.setAttribute('title', item.text)
+  text.setAttribute('data-role', 'requirement-text')
+  text.addEventListener('dblclick', function (ev) {
+    if (ev && typeof ev.preventDefault === 'function') ev.preventDefault()
+    if (ev && typeof ev.stopPropagation === 'function') ev.stopPropagation()
+    beginRequirementEdit(item.id)
+  })
+  row.appendChild(text)
+  var actions = document.createElement('div')
+  Object.assign(actions.style, PALETTE_UI.reqActions)
+  row.appendChild(actions)
+  if (done) {
+    var jump = document.createElement('span')
+    Object.assign(jump.style, PALETTE_UI.reqJump)
+    jump.textContent = paletteText('requirementsJump')
+    jump.setAttribute('role', 'button')
+    jump.setAttribute('title', paletteText('requirementsJumpHint'))
+    jump.setAttribute('aria-label', paletteText('requirementsJumpHint'))
+    jump.setAttribute('data-role', 'requirement-jump')
+    jump.setAttribute('data-session-id', item.sessionId)
+    jump.addEventListener('mousedown', function (ev) {
+      ev.preventDefault()
+      ev.stopPropagation()
+      closeImplementWindow()
+      openSession(item.sessionId)
+    })
+    actions.appendChild(jump)
+    var reopen = document.createElement('span')
+    Object.assign(reopen.style, PALETTE_UI.reqAction)
+    reopen.textContent = paletteText('requirementsReopen')
+    reopen.setAttribute('role', 'button')
+    reopen.setAttribute('title', paletteText('requirementsReopenHint'))
+    reopen.setAttribute('aria-label', paletteText('requirementsReopenHint'))
+    reopen.setAttribute('data-role', 'requirement-reopen')
+    reopen.addEventListener('mousedown', function (ev) {
+      ev.preventDefault()
+      ev.stopPropagation()
+      reopenRequirement(req.workspaceKey, item.id)
+      req.notice = ''
+      renderRequirements()
+      if (PALETTE.open) refreshPalette()
+    })
+    actions.appendChild(reopen)
+  } else {
+    var edit = document.createElement('span')
+    Object.assign(edit.style, PALETTE_UI.reqAction)
+    edit.textContent = paletteText('requirementsEdit')
+    edit.setAttribute('role', 'button')
+    edit.setAttribute('title', paletteText('requirementsEdit'))
+    edit.setAttribute('aria-label', paletteText('requirementsEdit'))
+    edit.setAttribute('data-role', 'requirement-edit')
+    edit.addEventListener('mousedown', function (ev) {
+      ev.preventDefault()
+      ev.stopPropagation()
+      beginRequirementEdit(item.id)
+    })
+    actions.appendChild(edit)
+  }
+  var del = document.createElement('span')
+  Object.assign(del.style, PALETTE_UI.reqAction)
+  del.textContent = paletteText('requirementsDelete')
+  del.setAttribute('role', 'button')
+  del.setAttribute('title', paletteText('requirementsDelete'))
+  del.setAttribute('aria-label', paletteText('requirementsDelete'))
+  del.setAttribute('data-role', 'requirement-delete')
+  del.addEventListener('mousedown', function (ev) {
+    ev.preventDefault()
+    ev.stopPropagation()
+    deleteRequirementRow(req, item)
+  })
+  actions.appendChild(del)
+  if (!done && !IMPLEMENT_PICK.targeting) {
+    row.setAttribute('draggable', 'true')
+    wireRequirementDrag(row, req, item)
+  }
+  return row
+}
+
+/**
+ * Wire the drag that carries one open point onto a workspace row in the rail.
+ * @param {Element} row - the point's row.
+ * @param {object} req - the popup state.
+ * @param {object} item - one stored point.
+ * @returns {void}
+ */
+function wireRequirementDrag(row, req, item) {
+  row.addEventListener('dragstart', function (ev) {
+    IMPLEMENT_PICK.dragRequirement = { workspaceKey: req.workspaceKey, id: item.id }
+    row.style.opacity = '0.45'
+    if (ev && ev.dataTransfer) {
+      try {
+        ev.dataTransfer.effectAllowed = 'move'
+        ev.dataTransfer.setData('text/plain', item.id)
+      } catch (error) {
+        /* a host that refuses the transfer still gets the in-memory point */
+      }
+    }
+  })
+  row.addEventListener('dragend', function () {
+    IMPLEMENT_PICK.dragRequirement = null
+    clearImplementDropMark()
+    renderImplementWindow()
+  })
+}
+
+/** Clear the highlight drawn on the workspace row a drag hovers over. */
+function clearImplementDropMark() {
+  var pick = IMPLEMENT_PICK
+  if (pick.dropNode) {
+    pick.dropNode.style.boxShadow = ''
+    pick.dropNode.removeAttribute('data-drop')
+  }
+  pick.dropNode = null
+}
+
+/** Highlight one workspace row as the place the dragged point will land. */
+function markImplementDrop(row) {
+  var pick = IMPLEMENT_PICK
+  if (pick.dropNode && pick.dropNode !== row) {
+    pick.dropNode.style.boxShadow = ''
+    pick.dropNode.removeAttribute('data-drop')
+  }
+  pick.dropNode = row
+  row.setAttribute('data-drop', 'true')
+  row.style.boxShadow = 'inset 0 0 0 1px ' + UI_INK.accent
+}
+
+/**
+ * Move a dragged point into the workspace row it was dropped on.
+ * @param {{workspaceKey: string, id: string}} drag - where the point came from.
+ * @param {{key: string, label: string}} ws - the workspace row dropped on.
+ * @returns {boolean} whether the point moved.
+ */
+function dropRequirementOnWorkspace(drag, ws) {
+  var pick = IMPLEMENT_PICK
+  var req = PALETTE.requirements
+  if (!pick.open || !req || !req.open || !drag || !ws || !ws.key) return false
+  if (String(ws.key) === String(drag.workspaceKey)) return false
+  var moved = moveRequirement(drag.workspaceKey, drag.id, ws.key)
+  if (!moved) {
+    req.notice = paletteText('requirementsFull')
+    return false
+  }
+  delete req.selected[drag.id]
+  if (req.undo && req.undo.item && req.undo.item.id === drag.id) req.undo = null
+  req.notice = paletteText('requirementsMoved') + String(ws.label || '')
+  return true
+}
+
+/**
+ * Drop one point and keep what it takes to put it back.
+ * @param {object} req - the popup state.
+ * @param {object} item - the point as displayed.
+ * @returns {void}
+ */
+function deleteRequirementRow(req, item) {
+  IMPLEMENT_PICK.zone = 'pick'
+  var items = requirementsOf(req.workspaceKey)
+  var index = -1
+  for (var i = 0; i < items.length; i++) {
+    if (items[i].id === item.id) {
+      index = i
+      break
+    }
+  }
+  removeRequirement(req.workspaceKey, item.id)
+  delete req.selected[item.id]
+  if (req.editing === item.id) req.editing = ''
+  req.undo = { workspaceKey: req.workspaceKey, item: item, index: index }
+  req.notice = ''
+  renderRequirements()
+  if (PALETTE.open) refreshPalette()
+}
+
+/** Put the last removed point back where it stood. */
+function undoRequirementRemoval() {
+  var req = PALETTE.requirements
+  if (!req || !req.open || !req.undo) return false
+  IMPLEMENT_PICK.zone = 'pick'
+  var pending = req.undo
+  req.undo = null
+  var restored = restoreRequirement(pending.workspaceKey, pending.item, pending.index)
+  req.notice = restored ? '' : paletteText('requirementsFull')
+  renderRequirements()
+  if (PALETTE.open) refreshPalette()
+  return restored
+}
+
+/**
+ * Move the popup's keyboard cursor through the displayed list.
+ * @param {number} delta - -1 up, +1 down.
+ * @returns {void}
+ */
+function moveRequirementActive(delta) {
+  var req = PALETTE.requirements
+  if (!req || !req.open) return
+  var flat = groupRequirements(requirementsOf(req.workspaceKey)).flat
+  if (!flat.length) return
+  var next = req.active < 0
+    ? (delta > 0 ? 0 : flat.length - 1)
+    : req.active + delta
+  if (next < 0) next = 0
+  if (next > flat.length - 1) next = flat.length - 1
+  if (next === req.active) return
+  req.active = next
+  renderRequirements()
+}
+
+/** The point the popup's keyboard cursor stands on, if any. */
+function activeRequirement() {
+  var req = PALETTE.requirements
+  if (!req || !req.open || req.active < 0) return null
+  var flat = groupRequirements(requirementsOf(req.workspaceKey)).flat
+  return flat[req.active] || null
+}
+
+/**
+ * Answer the popup's own navigation keys.
+ * @param {string} key - lower-cased key.
+ * @returns {boolean} whether the popup acted on it.
+ */
+function requirementsKeyDown(key) {
+  var req = PALETTE.requirements
+  if (!req || !req.open) return false
+  if (key === 'escape') {
+    closeImplementWindow()
+    return true
+  }
+  if (key === 'e') {
+    moveRequirementActive(-1)
+    return true
+  }
+  if (key === 'd') {
+    moveRequirementActive(1)
+    return true
+  }
+  if (key === 's') {
+    leaveImplementPick()
+    return true
+  }
+  if (key === 'f') {
+    startRequirementsSession()
+    return true
+  }
+  if (key === 'c') {
+    beginContinueRequirements()
+    return true
+  }
+  if (key === 'a') {
+    toggleRequirementSelectAll()
+    return true
+  }
+  var item = activeRequirement()
+  if (!item) return false
+  var done = item.done === true && !!item.sessionId
+  if (key === ' ') {
+    if (!done) toggleRequirementSelection(item.id)
+    return true
+  }
+  if (key === 'enter') {
+    if (done) {
+      closeImplementWindow()
+      openSession(item.sessionId)
+    } else {
+      beginRequirementEdit(item.id)
+    }
+    return true
+  }
+  if (key === 'delete' || key === 'backspace') {
+    deleteRequirementRow(req, item)
+    return true
+  }
+  return false
+}
+
+/**
+ * One point's row while it is being edited: the growing field and the two
+ * explicit ways out, so a stray click cannot rewrite a stored point.
+ * @param {object} req - the popup state.
+ * @param {object} item - one stored point.
+ * @returns {Element} the editing row.
+ */
+function buildRequirementEditorRow(req, item) {
+  var row = document.createElement('div')
+  Object.assign(row.style, PALETTE_UI.reqRow, PALETTE_UI.reqEditRow)
+  row.setAttribute('data-role', 'requirement-row')
+  row.setAttribute('data-requirement-id', item.id)
+  row.addEventListener('mousedown', function (ev) {
+    ev.preventDefault()
+    ev.stopPropagation()
+  })
+  var editor = document.createElement('textarea')
+  Object.assign(editor.style, PALETTE_UI.reqInput)
+  editor.style.width = '100%'
+  editor.style.flex = '0 0 auto'
+  editor.setAttribute('rows', '1')
+  editor.setAttribute('data-role', 'requirement-edit-input')
+  editor.setAttribute('aria-label', paletteText('requirementsEdit'))
+  editor.value = item.text
+  editor.addEventListener('mousedown', function (ev) {
+    ev.stopPropagation()
+  })
+  editor.addEventListener('input', function () {
+    fitRequirementEditor(editor)
+  })
+  editor.addEventListener('keydown', function (ev) {
+    ev.stopPropagation()
+    if (ev.key === 'Enter' && !ev.shiftKey) {
+      ev.preventDefault()
+      commitRequirementEdit(item.id, editor.value)
+    } else if (ev.key === 'Escape') {
+      ev.preventDefault()
+      cancelRequirementEdit()
+    }
+  })
+  fitRequirementEditor(editor)
+  req.editInput = editor
+  var place = document.createElement('span')
+  Object.assign(place.style, PALETTE_UI.reqEditPlace)
+  place.textContent = paletteText('requirementsWorkspace')
+  var picker = document.createElement('select')
+  Object.assign(picker.style, PALETTE_UI.reqWorkspaceSelect)
+  picker.setAttribute('data-role', 'requirement-edit-workspace')
+  picker.setAttribute('aria-label', paletteText('requirementsWorkspace'))
+  picker.setAttribute('title', paletteText('requirementsWorkspace'))
+  var choices = requirementWorkspaces()
+  for (var c = 0; c < choices.length; c++) {
+    var option = document.createElement('option')
+    option.value = choices[c].key
+    option.textContent = choices[c].label
+    picker.appendChild(option)
+  }
+  picker.value = req.workspaceKey
+  picker.addEventListener('mousedown', function (ev) {
+    ev.stopPropagation()
+  })
+  req.editWorkspace = picker
+  var save = document.createElement('span')
+  Object.assign(save.style, PALETTE_UI.configButton)
+  save.textContent = paletteText('requirementsSave')
+  save.setAttribute('role', 'button')
+  save.setAttribute('data-role', 'requirement-edit-save')
+  save.addEventListener('mousedown', function (ev) {
+    ev.preventDefault()
+    ev.stopPropagation()
+    commitRequirementEdit(item.id, editor.value)
+  })
+  var cancel = document.createElement('span')
+  Object.assign(cancel.style, PALETTE_UI.configButton)
+  cancel.textContent = paletteText('requirementsCancel')
+  cancel.setAttribute('role', 'button')
+  cancel.setAttribute('data-role', 'requirement-edit-cancel')
+  cancel.addEventListener('mousedown', function (ev) {
+    ev.preventDefault()
+    ev.stopPropagation()
+    cancelRequirementEdit()
+  })
+  var actions = document.createElement('div')
+  Object.assign(actions.style, PALETTE_UI.reqEditActions)
+  actions.appendChild(place)
+  actions.appendChild(picker)
+  actions.appendChild(save)
+  actions.appendChild(cancel)
+  row.appendChild(editor)
+  row.appendChild(actions)
+  return row
+}
+
+/**
+ * Open the inline editor for one point.
+ * @param {string} id - the point's id.
+ * @returns {void}
+ */
+function beginRequirementEdit(id) {
+  var req = PALETTE.requirements
+  if (!req || !req.open || !id) return
+  IMPLEMENT_PICK.zone = 'pick'
+  req.editing = String(id)
+  req.notice = ''
+  renderRequirements()
+  var editor = req.editInput
+  if (!editor) return
+  if (typeof editor.focus === 'function') editor.focus()
+  if (typeof editor.setSelectionRange === 'function') {
+    var end = String(editor.value || '').length
+    editor.setSelectionRange(end, end)
+  }
+}
+
+/** Leave the inline editor without touching the stored point. */
+function cancelRequirementEdit() {
+  var req = PALETTE.requirements
+  if (!req || !req.open) return
+  IMPLEMENT_PICK.zone = 'pick'
+  req.editing = ''
+  req.editInput = null
+  req.editWorkspace = null
+  renderRequirements()
+}
+
+/**
+ * Write the inline editor's words back to the stored point.
+ * @param {string} id - the point's id.
+ * @param {string} text - what the field holds now.
+ * @returns {void}
+ */
+function commitRequirementEdit(id, text) {
+  var req = PALETTE.requirements
+  if (!req || !req.open) return
+  var word = String(text || '').trim()
+  if (!word) {
+    cancelRequirementEdit()
+    return
+  }
+  var target = req.editWorkspace ? String(req.editWorkspace.value || '') : ''
+  var source = req.workspaceKey
+  var notice = ''
+  if (target && target !== source) {
+    if (moveRequirement(source, id, target)) {
+      updateRequirement(target, id, word)
+      delete req.selected[id]
+      if (req.undo && req.undo.item && req.undo.item.id === id) req.undo = null
+      var choices = requirementWorkspaces()
+      var label = target
+      for (var i = 0; i < choices.length; i++) {
+        if (choices[i].key === target) {
+          label = choices[i].label
+          break
+        }
+      }
+      notice = paletteText('requirementsMoved') + label
+    } else {
+      updateRequirement(source, id, word)
+      notice = paletteText('requirementsFull')
+    }
+  } else {
+    updateRequirement(source, id, word)
+  }
+  IMPLEMENT_PICK.zone = 'pick'
+  req.editing = ''
+  req.editInput = null
+  req.editWorkspace = null
+  req.notice = notice
+  renderImplementWindow()
+  if (PALETTE.open) refreshPalette()
+}
+
+/**
+ * Tick or untick one point for the next new conversation.
+ * @param {string} id - the point's id.
+ * @returns {void}
+ */
+function toggleRequirementSelection(id) {
+  var req = PALETTE.requirements
+  if (!req || !req.open || !id) return
+  IMPLEMENT_PICK.zone = 'pick'
+  if (req.selected[id]) delete req.selected[id]
+  else req.selected[id] = true
+  req.notice = ''
+  renderRequirements()
+}
+
+/**
+ * Tick every open point of the current workspace, or clear them all when
+ * they are already ticked.
+ * @returns {boolean} whether the selection changed.
+ */
+function toggleRequirementSelectAll() {
+  var req = PALETTE.requirements
+  if (!req || !req.open || req.busy) return false
+  IMPLEMENT_PICK.zone = 'pick'
+  var open = groupRequirements(requirementsOf(req.workspaceKey)).open
+  if (!open.length) return false
+  var all = true
+  for (var i = 0; i < open.length; i++) {
+    if (!req.selected[open[i].id]) {
+      all = false
+      break
+    }
+  }
+  req.selected = Object.create(null)
+  if (!all) {
+    for (var j = 0; j < open.length; j++) req.selected[open[j].id] = true
+  }
+  req.notice = ''
+  renderRequirements()
+  return true
+}
+
+/** Take the input's text as one new point. */
+function submitRequirementInput() {
+  var req = PALETTE.requirements
+  if (!req || !req.open || !req.input) return
+  IMPLEMENT_PICK.zone = 'input'
+  var word = String(req.input.value || '').trim()
+  if (!word) return
+  var added = addRequirement(req.workspaceKey, word)
+  if (!added) {
+    req.notice = paletteText('requirementsFull')
+    renderRequirements()
+    return
+  }
+  req.input.value = ''
+  fitRequirementEditor(req.input)
+  req.notice = ''
+  renderRequirements()
+  if (PALETTE.open) refreshPalette()
+  if (typeof req.input.focus === 'function') req.input.focus()
+}
+
+/**
+ * The open points ticked in the needs popup, in list order.
+ * @param {object} req - the popup state.
+ * @returns {Array<object>} the ticked points.
+ */
+function pickedRequirementItems(req) {
+  var items = requirementsOf(req.workspaceKey)
+  var picked = []
+  for (var i = 0; i < items.length; i++) {
+    if (req.selected[items[i].id]) picked.push(items[i])
+  }
+  return picked
+}
+
+/**
+ * Open a new conversation in the workspace with the ticked points as its
+ * draft, one point per line; the points stay in the list as done, tied to
+ * the conversation they started.
+ * @returns {boolean} whether the host request was started.
+ */
+function startRequirementsSession() {
+  var req = PALETTE.requirements
+  if (!req || !req.open || req.busy) return false
+  var picked = pickedRequirementItems(req)
+  if (!picked.length) {
+    req.notice = paletteText('requirementsPick')
+    renderRequirements()
+    return false
+  }
+  var services = taskServices()
+  var sessions = services && services.controller
+  if (!sessions || typeof sessions.create !== 'function') {
+    req.notice = paletteText('requirementsUnavailable')
+    renderRequirements()
+    return false
+  }
+  var body = picked.map(function (item) {
+    return item.text
+  }).join('\n')
+  var first = String(picked[0].text || '').trim()
+  var title = first.length > 40 ? first.slice(0, 40) + '…' : first
+  var ids = picked.map(function (item) {
+    return item.id
+  })
+  if (req.workspaceKey === BOARD_INBOX) {
+    var pick = IMPLEMENT_PICK
+    if (!pick.open || pick.targeting) return false
+    pick.targeting = true
+    pick.zone = 'rail'
+    pick.pending = picked
+    pick.requirementsKey = req.workspaceKey
+    pick.requirementsLabel = req.label
+    pick.active = 0
+    pick.busy = false
+    pick.notice = ''
+    if (req.input && typeof req.input.blur === 'function') req.input.blur()
+    renderImplementWindow()
+    return true
+  }
+  req.busy = true
+  req.notice = ''
+  renderRequirements()
+  Promise.resolve(sessions.create({ workspaceId: req.workspaceKey })).then(function (created) {
+    var id = String(created || '')
+    if (!id) throw new Error(paletteText('requirementsUnavailable'))
+    return applyNewSessionDefault(id).then(function () {
+      if (body) queueDraft(id, body)
+      if (title) {
+        renameSession(id, title, function (reason) {
+          if (reason) console.warn('[dsh-vim] requirement session rename refused', reason)
+        })
+      }
+      completeRequirements(req.workspaceKey, ids, id)
+      req.busy = false
+      if (IMPLEMENT_PICK.open) closeImplementWindow()
+      if (PALETTE.open) refreshPalette()
+      openSession(id)
+      return true
+    })
+  }).catch(function (error) {
+    req.busy = false
+    if (PALETTE.requirements === req && req.open) {
+      var reason = error && error.rpcError && error.rpcError.message
+        ? String(error.rpcError.message)
+        : String(error && error.message ? error.message : error)
+      req.notice = paletteText('requirementsFailed') + reason
+      renderRequirements()
+    }
+  })
+  return true
+}
+
+/**
+ * Ask where the ticked points should continue: a real workspace's existing
+ * conversation, with the inbox choosing its workspace first.
+ * @returns {boolean} whether the target choice was started.
+ */
+function beginContinueRequirements() {
+  var req = PALETTE.requirements
+  var pick = IMPLEMENT_PICK
+  if (!pick.open || pick.busy || pick.targeting || !req || !req.open) return false
+  var picked = pickedRequirementItems(req)
+  if (!picked.length) {
+    req.notice = paletteText('requirementsPick')
+    renderRequirements()
+    return false
+  }
+  if (req.input && typeof req.input.blur === 'function' && document.activeElement === req.input) req.input.blur()
+  pick.pending = picked
+  pick.requirementsKey = req.workspaceKey
+  pick.requirementsLabel = req.label
+  pick.targetIntent = 'continue'
+  pick.zone = 'rail'
+  pick.notice = ''
+  if (req.workspaceKey === BOARD_INBOX) {
+    pick.targeting = true
+    pick.targetKind = 'workspace'
+    pick.active = 0
+    renderImplementWindow()
+    return true
+  }
+  return enterImplementSessionTarget(req.workspaceKey)
+}
+
+// ---------------------------------------------------------------------
+// requirement workspaces
+// ---------------------------------------------------------------------
+
+/** The workspaces a need can be filed under: the inbox first, then workspaces in sidebar order. */
+function requirementWorkspaces() {
+  var out = [{ key: BOARD_INBOX, label: paletteText('boardInbox') }]
+  var groups = workspaceGroups([]) || []
+  for (var i = 0; i < groups.length; i++) {
+    if (!groups[i].key) continue
+    out.push({ key: groups[i].key, label: groups[i].label })
+  }
+  return out
+}
+
+// ---------------------------------------------------------------------
+// implement window
+// ---------------------------------------------------------------------
+
+/** The implement window's closed shape. */
+function closedImplementPick() {
+  return { open: false, host: null, title: null, count: null, rail: null, rows: [], active: 0, zone: 'input', targeting: false, targetKind: '', targetIntent: '', targetWorkspaceKey: '', pending: [], requirementsKey: '', requirementsLabel: '', busy: false, notice: '', dragRequirement: null, dropNode: null }
+}
+
+/** The implement window: one popup with the workspace rail and the needs pane. */
+var IMPLEMENT_PICK = closedImplementPick()
+
+/** Real workspaces a conversation can be started in, in sidebar order. */
+function implementTargetWorkspaces() {
+  var groups = workspaceGroups([]) || []
+  var out = []
+  for (var i = 0; i < groups.length; i++) {
+    if (!groups[i].key) continue
+    out.push({ key: groups[i].key, label: groups[i].label })
+  }
+  return out
+}
+
+/** Whether the implement window is up. */
+function implementIsOpen() {
+  return IMPLEMENT_PICK.open
+}
+
+/**
+ * Open the implement window: the workspace rail on the left (the inbox
+ * first, then every real workspace) and the chosen workspace's needs on the
+ * right, all in one popup.
+ * @returns {boolean} whether the window opened.
+ */
+function openImplementWindow() {
+  if (IMPLEMENT_PICK.open) return true
+  if (PALETTE.requirements.open) return false
+  if (boardIsOpen() || PALETTE.open) return false
+  if (!taskServices()) return false
+  if (!document.body) return false
+  stopHold()
+  stopAnim()
+  clearFocusRequest()
+  var overlay = document.createElement('div')
+  Object.assign(overlay.style, PALETTE_UI.configOverlay)
+  overlay.setAttribute('data-role', 'implement')
+  overlay.addEventListener('mousedown', function (ev) {
+    ev.preventDefault()
+    ev.stopPropagation()
+    if (ev.target === overlay) closeImplementWindow()
+  })
+  var panel = document.createElement('div')
+  Object.assign(panel.style, PALETTE_UI.configPanel, PALETTE_UI.implementPanel)
+  panel.className = 'dshv-window'
+  panel.style.fontSize = (settings.paletteFont + 1) + 'px'
+  panel.setAttribute('role', 'dialog')
+  panel.setAttribute('aria-label', paletteText('implementTitle'))
+  panel.addEventListener('mousedown', function (ev) {
+    ev.stopPropagation()
+  })
+  var header = document.createElement('div')
+  Object.assign(header.style, PALETTE_UI.configHeader)
+  var title = document.createElement('span')
+  Object.assign(title.style, PALETTE_UI.configTitle)
+  title.setAttribute('data-role', 'implement-title')
+  var count = document.createElement('span')
+  Object.assign(count.style, PALETTE_UI.reqCount)
+  count.setAttribute('data-role', 'requirement-count')
+  var close = document.createElement('span')
+  Object.assign(close.style, PALETTE_UI.headerButton)
+  close.style.marginLeft = '0'
+  close.textContent = '×'
+  close.setAttribute('data-role', 'implement-close')
+  close.setAttribute('title', paletteText('configClose'))
+  close.setAttribute('aria-label', paletteText('configClose'))
+  close.addEventListener('mousedown', function (ev) {
+    ev.preventDefault()
+    ev.stopPropagation()
+    closeImplementWindow()
+  })
+  header.appendChild(title)
+  header.appendChild(count)
+  header.appendChild(close)
+  var bodyEl = document.createElement('div')
+  Object.assign(bodyEl.style, PALETTE_UI.reqBody)
+  var rail = document.createElement('div')
+  Object.assign(rail.style, PALETTE_UI.reqRail)
+  rail.setAttribute('role', 'listbox')
+  rail.setAttribute('aria-label', paletteText('implementPickWorkspace'))
+  rail.setAttribute('data-role', 'implement-workspace-list')
+  var pane = buildRequirementsPane()
+  bodyEl.appendChild(rail)
+  bodyEl.appendChild(pane.main)
+  panel.appendChild(header)
+  panel.appendChild(bodyEl)
+  overlay.appendChild(panel)
+  document.body.appendChild(overlay)
+  var first = requirementWorkspaces()[0] || { key: '', label: '' }
+  IMPLEMENT_PICK = {
+    open: true,
+    host: overlay,
+    title: title,
+    count: count,
+    rail: rail,
+    rows: [],
+    active: 0,
+    zone: 'input',
+    targeting: false,
+    targetKind: '',
+    targetIntent: '',
+    targetWorkspaceKey: '',
+    pending: [],
+    requirementsKey: '',
+    requirementsLabel: '',
+    busy: false,
+    notice: '',
+    dragRequirement: null,
+    dropNode: null,
+  }
+  PALETTE.requirements = {
+    open: true,
+    title: title,
+    list: pane.list,
+    input: pane.input,
+    status: pane.status,
+    start: pane.start,
+    continueButton: pane.continueButton,
+    undoButton: pane.undoButton,
+    selectAll: pane.selectAll,
+    count: count,
+    workspaceKey: String(first.key || ''),
+    label: String(first.label || ''),
+    selected: Object.create(null),
+    editing: '',
+    editInput: null,
+    editWorkspace: null,
+    busy: false,
+    notice: '',
+    active: -1,
+    undo: null,
+    rowNodes: [],
+  }
+  renderImplementWindow()
+  fitRequirementEditor(pane.input)
+  if (pane.input && typeof pane.input.focus === 'function') pane.input.focus()
+  return true
+}
+
+/** Close the implement window and its needs pane. */
+function closeImplementWindow() {
+  var pick = IMPLEMENT_PICK
+  if (!pick.open) return false
+  var req = PALETTE.requirements
+  if (req && req.input && typeof req.input.blur === 'function' && document.activeElement === req.input) req.input.blur()
+  if (pick.host && pick.host.parentNode) pick.host.parentNode.removeChild(pick.host)
+  IMPLEMENT_PICK = closedImplementPick()
+  PALETTE.requirements = closedRequirements()
+  return true
+}
+
+/**
+ * One workspace row of the implement window's rail.
+ * @param {object} pick - the window state.
+ * @param {object} ws - `{key, label}`.
+ * @param {number} index - its place in the list.
+ * @returns {Element} the row.
+ */
+function buildImplementWorkspaceRow(pick, ws, index) {
+  var active = index === pick.active
+  var row = document.createElement('div')
+  Object.assign(row.style, PALETTE_UI.requireRow)
+  if (active) Object.assign(row.style, PALETTE_UI.requireRowActive)
+  row.setAttribute('role', 'option')
+  row.setAttribute('data-role', 'implement-workspace')
+  row.setAttribute('data-workspace-id', ws.key)
+  row.setAttribute('aria-label', ws.label)
+  row.setAttribute('aria-selected', active ? 'true' : 'false')
+  var name = document.createElement('span')
+  Object.assign(name.style, PALETTE_UI.requireRowName)
+  name.textContent = ws.label
+  row.appendChild(name)
+  var count = pendingRequirementCount(ws.key)
+  if (count) {
+    var badge = document.createElement('span')
+    Object.assign(badge.style, PALETTE_UI.requireRowCount)
+    badge.setAttribute('data-role', 'implement-workspace-count')
+    badge.textContent = String(count)
+    row.appendChild(badge)
+  }
+  row.addEventListener('mousedown', function (ev) {
+    ev.preventDefault()
+    ev.stopPropagation()
+    pick.active = index
+    chooseImplementWorkspace(pick.rows[index])
+  })
+  if (!pick.targeting) {
+    row.addEventListener('dragover', function (ev) {
+      var drag = pick.dragRequirement
+      if (!drag || String(drag.workspaceKey) === String(ws.key)) return
+      if (typeof ev.preventDefault === 'function') ev.preventDefault()
+      if (ev.dataTransfer) ev.dataTransfer.dropEffect = 'move'
+      markImplementDrop(row)
+    })
+    row.addEventListener('dragleave', function (ev) {
+      if (ev && ev.relatedTarget && typeof row.contains === 'function' && row.contains(ev.relatedTarget)) return
+      if (pick.dropNode === row) clearImplementDropMark()
+    })
+    row.addEventListener('drop', function (ev) {
+      var drag = pick.dragRequirement
+      if (!drag) return
+      if (typeof ev.preventDefault === 'function') ev.preventDefault()
+      if (typeof ev.stopPropagation === 'function') ev.stopPropagation()
+      pick.dragRequirement = null
+      clearImplementDropMark()
+      dropRequirementOnWorkspace(drag, ws)
+      renderImplementWindow()
+      if (PALETTE.open) refreshPalette()
+    })
+  }
+  return row
+}
+
+/** Paint the whole implement window: the rail and, beside it, the needs. */
+function renderImplementWindow() {
+  var pick = IMPLEMENT_PICK
+  if (!pick.open) return
+  if (pick.host) pick.host.setAttribute('data-zone', pick.zone)
+  renderImplementRail()
+  if (PALETTE.requirements && PALETTE.requirements.open) renderRequirements()
+}
+
+/**
+ * One workspace's conversations that a need can continue in, in the sidebar's
+ * own order (pinned first, then newest-first by update time).
+ * @param {string} workspaceKey - workspace id.
+ * @returns {Array<{id: string, label: string}>} the conversations.
+ */
+function implementTargetSessions(workspaceKey) {
+  var key = String(workspaceKey || '')
+  if (!key) return []
+  var groups = workspaceGroups(conversationPool()) || []
+  var rows = null
+  for (var i = 0; i < groups.length; i++) {
+    if (groups[i].key === key) {
+      rows = groups[i].rows
+      break
+    }
+  }
+  var out = []
+  if (!rows) return out
+  // The picker follows the sidebar's own order rather than the task
+  // window's fixed ledger: pinned conversations lead, the rest newest-first
+  // by update time (what the sidebar shows by default).
+  var pins = pinnedSessionIds()
+  var pinned = Object.create(null)
+  for (var p = 0; p < pins.length; p++) pinned[pins[p]] = true
+  var ordered = rows.slice().sort(function (a, b) {
+    var gap = (Number(b.updatedAt) || 0) - (Number(a.updatedAt) || 0)
+    if (gap) return gap
+    return a.id < b.id ? -1 : a.id > b.id ? 1 : 0
+  })
+  var lead = []
+  var rest = []
+  for (var k = 0; k < ordered.length; k++) {
+    if (pinned[ordered[k].id]) lead.push(ordered[k])
+    else rest.push(ordered[k])
+  }
+  ordered = lead.concat(rest)
+  for (var j = 0; j < ordered.length; j++) {
+    var row = ordered[j]
+    if (!row || !row.id) continue
+    var label = String(row.displayTitle || row.title || paletteText('untitledSession'))
+    out.push({ id: String(row.id), label: label })
+  }
+  return out
+}
+
+/**
+ * One conversation row of the rail while choosing where needs continue.
+ * @param {object} pick - the window state.
+ * @param {{id: string, label: string}} session - one target conversation.
+ * @param {number} index - its place in the list.
+ * @returns {Element} the row.
+ */
+function buildImplementSessionRow(pick, session, index) {
+  var active = index === pick.active
+  var row = document.createElement('div')
+  Object.assign(row.style, PALETTE_UI.requireRow)
+  if (active) Object.assign(row.style, PALETTE_UI.requireRowActive)
+  row.setAttribute('role', 'option')
+  row.setAttribute('data-role', 'implement-session')
+  row.setAttribute('data-session-id', session.id)
+  row.setAttribute('aria-label', session.label)
+  row.setAttribute('title', session.label)
+  row.setAttribute('aria-selected', active ? 'true' : 'false')
+  var name = document.createElement('span')
+  Object.assign(name.style, PALETTE_UI.requireRowName)
+  name.textContent = session.label
+  row.appendChild(name)
+  row.addEventListener('mousedown', function (ev) {
+    ev.preventDefault()
+    ev.stopPropagation()
+    pick.active = index
+    chooseImplementSession(session)
+  })
+  return row
+}
+
+/** Paint the rail: workspaces, or conversations while choosing a target. */
+function renderImplementRail() {
+  var pick = IMPLEMENT_PICK
+  if (!pick.open || !pick.rail) return
+  clearImplementDropMark()
+  var sessionTarget = pick.targeting && pick.targetKind === 'session'
+  pick.rows = sessionTarget
+    ? implementTargetSessions(pick.targetWorkspaceKey)
+    : pick.targeting ? implementTargetWorkspaces() : requirementWorkspaces()
+  if (pick.active < 0) pick.active = 0
+  if (pick.active >= pick.rows.length) pick.active = pick.rows.length ? pick.rows.length - 1 : 0
+  pick.rail.textContent = ''
+  if (!pick.rows.length) {
+    var empty = document.createElement('div')
+    Object.assign(empty.style, PALETTE_UI.empty)
+    empty.setAttribute('data-role', sessionTarget ? 'implement-session-empty' : 'implement-workspace-empty')
+    empty.textContent = paletteText(sessionTarget ? 'implementNoSession' : 'implementNoWorkspace')
+    pick.rail.appendChild(empty)
+  }
+  for (var i = 0; i < pick.rows.length; i++) {
+    pick.rail.appendChild(sessionTarget
+      ? buildImplementSessionRow(pick, pick.rows[i], i)
+      : buildImplementWorkspaceRow(pick, pick.rows[i], i))
+  }
+}
+
+/**
+ * Show one workspace's needs in the right pane, without leaving the window.
+ * @param {object} ws - `{key, label}`.
+ * @returns {boolean} whether the pane switched.
+ */
+function selectImplementWorkspace(ws) {
+  var pick = IMPLEMENT_PICK
+  var req = PALETTE.requirements
+  if (!pick.open || !req || !req.open || !ws) return false
+  pick.zone = 'rail'
+  req.workspaceKey = String(ws.key || '')
+  req.label = String(ws.label || '')
+  req.selected = Object.create(null)
+  req.editing = ''
+  req.editInput = null
+  req.busy = false
+  req.notice = ''
+  req.active = -1
+  req.undo = null
+  pick.dragRequirement = null
+  clearImplementDropMark()
+  if (req.input && typeof req.input.blur === 'function' && document.activeElement === req.input) req.input.blur()
+  renderImplementWindow()
+  return true
+}
+
+/** Step the rail's highlight through the workspaces, stopping at both ends. */
+function moveImplementRail(delta) {
+  var pick = IMPLEMENT_PICK
+  var req = PALETTE.requirements
+  if (!pick.open || pick.targeting || !req || !req.open) return false
+  var rows = requirementWorkspaces()
+  if (!rows.length) return false
+  var at = 0
+  for (var i = 0; i < rows.length; i++) {
+    if (rows[i].key === req.workspaceKey) {
+      at = i
+      break
+    }
+  }
+  var next = Math.max(0, Math.min(rows.length - 1, at + delta))
+  if (next === at) return false
+  pick.active = next
+  return selectImplementWorkspace(rows[next])
+}
+
+/** Move the focus into the needs list of the workspace the rail points at. */
+function enterImplementPick() {
+  var pick = IMPLEMENT_PICK
+  var req = PALETTE.requirements
+  if (!pick.open || pick.targeting || !req || !req.open) return false
+  pick.zone = 'pick'
+  var flat = groupRequirements(requirementsOf(req.workspaceKey)).flat
+  if (req.active < 0 && flat.length) req.active = 0
+  renderImplementWindow()
+  return true
+}
+
+/** Move the focus back to the workspace rail (left). */
+function leaveImplementPick() {
+  var pick = IMPLEMENT_PICK
+  var req = PALETTE.requirements
+  if (!pick.open || pick.targeting || !req || !req.open) return false
+  pick.zone = 'rail'
+  req.active = -1
+  var rows = requirementWorkspaces()
+  for (var i = 0; i < rows.length; i++) {
+    if (rows[i].key === req.workspaceKey) {
+      pick.active = i
+      break
+    }
+  }
+  renderImplementWindow()
+  return true
+}
+
+/** Focus the add field, so typing writes into it. */
+function focusImplementInput() {
+  var pick = IMPLEMENT_PICK
+  var req = PALETTE.requirements
+  if (!pick.open || pick.targeting || !req || !req.open) return false
+  pick.zone = 'input'
+  renderImplementWindow()
+  if (req.input && typeof req.input.focus === 'function') req.input.focus()
+  return true
+}
+
+/** Leave the add field for the workspace rail (Space on an empty field). */
+function leaveImplementInput() {
+  var pick = IMPLEMENT_PICK
+  var req = PALETTE.requirements
+  if (!pick.open || pick.targeting || !req || !req.open) return false
+  pick.zone = 'rail'
+  if (req.input && typeof req.input.blur === 'function' && document.activeElement === req.input) req.input.blur()
+  renderImplementWindow()
+  return true
+}
+
+/**
+ * Act on a workspace row: switch the needs pane to it, or (choosing a target
+ * for inbox needs) start the conversation there.
+ * @param {object} row - the chosen `{key, label}`.
+ * @returns {boolean} whether the action was started.
+ */
+function chooseImplementWorkspace(row) {
+  var pick = IMPLEMENT_PICK
+  if (!pick.open || pick.busy || !row) return false
+  if (pick.targeting) {
+    if (pick.targetKind === 'session') return chooseImplementSession(row)
+    if (pick.targetIntent === 'continue') return enterImplementSessionTarget(row.key)
+    return startImplementFromInbox(row.key)
+  }
+  return selectImplementWorkspace(row)
+}
+
+/**
+ * Turn the rail into one workspace's conversations so the reader can pick
+ * where the ticked needs continue.
+ * @param {string} workspaceKey - the workspace to list conversations from.
+ * @returns {boolean} whether the conversation choice was shown.
+ */
+function enterImplementSessionTarget(workspaceKey) {
+  var pick = IMPLEMENT_PICK
+  if (!pick.open || !workspaceKey) return false
+  pick.targeting = true
+  pick.targetKind = 'session'
+  pick.targetWorkspaceKey = String(workspaceKey)
+  pick.targetIntent = 'continue'
+  pick.busy = false
+  pick.notice = ''
+  pick.active = 0
+  var rows = implementTargetSessions(pick.targetWorkspaceKey)
+  var here = currentSession()
+  if (here) {
+    for (var i = 0; i < rows.length; i++) {
+      if (rows[i].id === here.id) {
+        pick.active = i
+        break
+      }
+    }
+  }
+  renderImplementWindow()
+  return true
+}
+
+/**
+ * Continue the pending needs in one existing conversation: the ticked points
+ * go into its waiting draft, the points are marked done against it, and the
+ * conversation opens. No conversation is created and no title is touched.
+ * @param {{id: string, label: string}} session - the conversation to continue in.
+ * @returns {boolean} whether the choice was accepted.
+ */
+function chooseImplementSession(session) {
+  var pick = IMPLEMENT_PICK
+  if (!pick.open || !pick.targeting || pick.targetKind !== 'session' || !session || !session.id) return false
+  if (!pick.pending.length) {
+    pick.notice = paletteText('requirementsPick')
+    renderImplementWindow()
+    return false
+  }
+  var body = pick.pending.map(function (item) {
+    return item.text
+  }).join('\n')
+  var ids = pick.pending.map(function (item) {
+    return item.id
+  })
+  var id = String(session.id)
+  if (body) queueDraft(id, body)
+  touchSessionActivity(id)
+  completeRequirements(pick.requirementsKey, ids, id)
+  pick.busy = false
+  if (IMPLEMENT_PICK === pick) closeImplementWindow()
+  if (PALETTE.open) refreshPalette()
+  openSession(id)
+  return true
+}
+
+/** Step the target highlight through the real workspaces, stopping at both ends. */
+function moveImplementTarget(delta) {
+  var pick = IMPLEMENT_PICK
+  if (!pick.open || !pick.targeting || !pick.rows.length) return
+  var count = pick.rows.length
+  pick.active = Math.max(0, Math.min(count - 1, pick.active + delta))
+  pick.notice = ''
+  renderImplementWindow()
+}
+
+/**
+ * Answer keys while the window waits for the inbox needs' target workspace.
+ * @param {string} key - lower-cased key.
+ * @returns {boolean} whether the window consumed it.
+ */
+function handleImplementTargetKey(key) {
+  var pick = IMPLEMENT_PICK
+  if (!pick.open || !pick.targeting) return false
+  if (key === 'escape' || key === 's') {
+    cancelImplementTarget()
+    return true
+  }
+  if (key === 'd') {
+    moveImplementTarget(1)
+    return true
+  }
+  if (key === 'e') {
+    moveImplementTarget(-1)
+    return true
+  }
+  if (key === 'f') {
+    var row = pick.rows[pick.active]
+    if (row) chooseImplementWorkspace(row)
+    return true
+  }
+  return true
+}
+
+/** Leave the target choice, back on the inbox needs as they were. */
+function cancelImplementTarget() {
+  var pick = IMPLEMENT_PICK
+  if (!pick.open || !pick.targeting) return false
+  pick.targeting = false
+  pick.targetKind = ''
+  pick.targetIntent = ''
+  pick.targetWorkspaceKey = ''
+  pick.pending = []
+  pick.requirementsKey = ''
+  pick.requirementsLabel = ''
+  pick.busy = false
+  pick.notice = ''
+  pick.active = 0
+  pick.zone = 'pick'
+  var workspaces = requirementWorkspaces()
+  var key = PALETTE.requirements && PALETTE.requirements.workspaceKey
+  for (var i = 0; i < workspaces.length; i++) {
+    if (workspaces[i].key === key) {
+      pick.active = i
+      break
+    }
+  }
+  var req = PALETTE.requirements
+  if (req && req.open) {
+    var flat = groupRequirements(requirementsOf(req.workspaceKey)).flat
+    req.active = flat.length ? 0 : -1
+  }
+  renderImplementWindow()
+  return true
+}
+
+/**
+ * Start a conversation for inbox needs in the workspace the reader picked.
+ * @param {string} targetKey - the real workspace to create the conversation in.
+ * @returns {boolean} whether the host request was started.
+ */
+function startImplementFromInbox(targetKey) {
+  var pick = IMPLEMENT_PICK
+  if (!pick.open || !pick.targeting || pick.busy || !targetKey) return false
+  var picked = pick.pending.slice()
+  if (!picked.length) {
+    pick.notice = paletteText('requirementsPick')
+    renderImplementWindow()
+    return false
+  }
+  var services = taskServices()
+  var sessions = services && services.controller
+  if (!sessions || typeof sessions.create !== 'function') {
+    pick.notice = paletteText('requirementsUnavailable')
+    renderImplementWindow()
+    return false
+  }
+  var body = picked.map(function (item) {
+    return item.text
+  }).join('\n')
+  var first = String(picked[0].text || '').trim()
+  var title = first.length > 40 ? first.slice(0, 40) + '…' : first
+  var ids = picked.map(function (item) {
+    return item.id
+  })
+  pick.busy = true
+  pick.notice = ''
+  renderImplementWindow()
+  Promise.resolve(sessions.create({ workspaceId: targetKey })).then(function (created) {
+    var id = String(created || '')
+    if (!id) throw new Error(paletteText('requirementsUnavailable'))
+    return applyNewSessionDefault(id).then(function () {
+      if (body) queueDraft(id, body)
+      if (title) {
+        renameSession(id, title, function (reason) {
+          if (reason) console.warn('[dsh-vim] requirement session rename refused', reason)
+        })
+      }
+      completeRequirements(BOARD_INBOX, ids, id)
+      pick.busy = false
+      if (IMPLEMENT_PICK === pick) closeImplementWindow()
+      openSession(id)
+      return true
+    })
+  }).catch(function (error) {
+    pick.busy = false
+    if (IMPLEMENT_PICK === pick && pick.open) {
+      var reason = error && error.rpcError && error.rpcError.message
+        ? String(error.rpcError.message)
+        : error && error.error && error.error.message
+          ? String(error.error.message)
+          : String(error && error.message ? error.message : error)
+      pick.notice = paletteText('requirementsFailed') + reason
+      renderImplementWindow()
+    }
+  })
+  return true
+}
+
+/**
+ * Answer the implement window's keys: the target choice's while it waits for
+ * one, otherwise the needs pane's.
+ * @param {string} key - lower-cased key.
+ * @param {object} [ev] - the keydown, for Shift+Tab.
+ * @returns {boolean} whether the window consumed it.
+ */
+function implementKeyDown(key, ev) {
+  var pick = IMPLEMENT_PICK
+  if (!pick.open) return false
+  if (pick.targeting) return handleImplementTargetKey(key)
+  if (key === 'escape') {
+    closeImplementWindow()
+    return true
+  }
+  var req = PALETTE.requirements
+  if (!req || !req.open) return true
+  if (pick.zone === 'input') pick.zone = 'rail'
+  if (pick.zone === 'rail') {
+    if (key === 'e') {
+      moveImplementRail(-1)
+      return true
+    }
+    if (key === 'd') {
+      moveImplementRail(1)
+      return true
+    }
+    if (key === 'f') {
+      enterImplementPick()
+      return true
+    }
+    if (key === ' ') {
+      focusImplementInput()
+      return true
+    }
+    return true
+  }
+  return requirementsKeyDown(key)
+}
+
+// ---------------------------------------------------------------------
+// tags
+// ---------------------------------------------------------------------
+
+/** The tags popup's closed shape. */
+function closedTags() {
+  return { open: false, host: null, panel: null, body: null, hint: null, status: null, manageButton: null, targetKind: 'session', targetId: '', title: '', mode: 'pick', draftName: '', draftColor: '', notice: '' }
+}
+
+/** A colour not worn by any current tag, else the next one in the palette. */
+function nextTagColor() {
+  var all = tagsOf()
+  var used = []
+  for (var i = 0; i < all.length; i++) used.push(all[i].color)
+  for (var c = 0; c < TAG_COLORS.length; c++) {
+    if (used.indexOf(TAG_COLORS[c]) < 0) return TAG_COLORS[c]
+  }
+  return TAG_COLORS[used.length % TAG_COLORS.length]
+}
+
+/**
+ * Open the tags popup for one conversation or workspace, over the task window.
+ * @param {string} targetKind - 'session' or 'workspace'.
+ * @param {string} targetId - conversation id or workspace id.
+ * @param {string} title - the target's displayed name.
+ * @returns {boolean} whether the popup opened.
+ */
+function openTagsWindow(targetKind, targetId, title) {
+  if (!PALETTE.open || PALETTE.tags.open || !PALETTE.host || !targetId) return false
+  if (PALETTE.config.open) return false
+  if (PALETTE.searchInput && typeof PALETTE.searchInput.blur === 'function') PALETTE.searchInput.blur()
+  var overlay = document.createElement('div')
+  Object.assign(overlay.style, PALETTE_UI.configOverlay)
+  overlay.setAttribute('data-role', 'tags')
+  overlay.addEventListener('mousedown', function (ev) {
+    ev.preventDefault()
+    ev.stopPropagation()
+    if (ev.target === overlay) closeTagsWindow()
+  })
+  var panel = document.createElement('div')
+  Object.assign(panel.style, PALETTE_UI.configPanel, PALETTE_UI.tagsPanel)
+  panel.className = 'dshv-window'
+  panel.style.fontSize = (settings.paletteFont + 1) + 'px'
+  panel.setAttribute('role', 'dialog')
+  panel.setAttribute('aria-label', paletteText('tagsTitle'))
+  panel.addEventListener('mousedown', function (ev) {
+    ev.stopPropagation()
+  })
+  var header = document.createElement('div')
+  Object.assign(header.style, PALETTE_UI.configHeader)
+  var titleNode = document.createElement('span')
+  Object.assign(titleNode.style, PALETTE_UI.configTitle)
+  titleNode.textContent = paletteText('tagsTitle') + ' · ' + String(title || '')
+  var manage = document.createElement('span')
+  Object.assign(manage.style, PALETTE_UI.configButton)
+  manage.style.marginLeft = 'auto'
+  manage.textContent = paletteText('tagsManage')
+  manage.setAttribute('role', 'button')
+  manage.setAttribute('data-role', 'tags-manage')
+  manage.addEventListener('mousedown', function (ev) {
+    ev.preventDefault()
+    ev.stopPropagation()
+    var state = PALETTE.tags
+    if (!state.open) return
+    state.mode = state.mode === 'manage' ? 'pick' : 'manage'
+    state.notice = ''
+    renderTags()
+  })
+  var close = document.createElement('span')
+  Object.assign(close.style, PALETTE_UI.headerButton)
+  close.style.marginLeft = '0'
+  close.textContent = '×'
+  close.setAttribute('data-role', 'tags-close')
+  close.setAttribute('title', paletteText('configClose'))
+  close.setAttribute('aria-label', paletteText('configClose'))
+  close.addEventListener('mousedown', function (ev) {
+    ev.preventDefault()
+    ev.stopPropagation()
+    closeTagsWindow()
+  })
+  header.appendChild(titleNode)
+  header.appendChild(manage)
+  header.appendChild(close)
+  var hint = document.createElement('div')
+  Object.assign(hint.style, PALETTE_UI.configHint)
+  hint.setAttribute('data-role', 'tags-hint')
+  var body = document.createElement('div')
+  Object.assign(body.style, PALETTE_UI.tagsBody)
+  body.setAttribute('data-role', 'tag-body')
+  var status = document.createElement('div')
+  Object.assign(status.style, PALETTE_UI.configStatus)
+  status.style.padding = '0 16px 10px'
+  status.setAttribute('data-role', 'tag-status')
+  panel.appendChild(header)
+  panel.appendChild(hint)
+  panel.appendChild(body)
+  panel.appendChild(status)
+  overlay.appendChild(panel)
+  PALETTE.host.appendChild(overlay)
+  PALETTE.tags = {
+    open: true,
+    host: overlay,
+    panel: panel,
+    body: body,
+    hint: hint,
+    status: status,
+    manageButton: manage,
+    targetKind: targetKind === 'workspace' ? 'workspace' : 'session',
+    targetId: String(targetId),
+    title: String(title || ''),
+    mode: 'pick',
+    draftName: '',
+    draftColor: nextTagColor(),
+    notice: '',
+  }
+  renderTags()
+  return true
+}
+
+/** Close the tags popup, leaving the task window open. */
+function closeTagsWindow() {
+  var state = PALETTE.tags
+  if (!state || !state.open) return false
+  if (state.host && state.host.parentNode) state.host.parentNode.removeChild(state.host)
+  PALETTE.tags = closedTags()
+  return true
+}
+
+/** Paint the tags popup from state. */
+function renderTags() {
+  var state = PALETTE.tags
+  if (!state || !state.open || !state.body) return
+  state.body.textContent = ''
+  if (state.hint) {
+    state.hint.textContent = paletteText(
+      state.mode === 'manage'
+        ? 'tagsManageHint'
+        : state.targetKind === 'workspace'
+          ? 'tagsWorkspaceHint'
+          : 'tagsHint'
+    )
+  }
+  if (state.manageButton) {
+    state.manageButton.textContent = paletteText(state.mode === 'manage' ? 'tagsDone' : 'tagsManage')
+  }
+  if (state.status) state.status.textContent = state.notice
+  if (state.mode === 'manage') renderTagManage(state)
+  else renderTagPicker(state)
+  state.body.appendChild(buildTagCreate(state))
+}
+
+/** Paint one picker chip to match whether its tag sits on the conversation. */
+function paintTagOption(chip, tag, on) {
+  Object.assign(chip.style, PALETTE_UI.tagOption, {
+    color: tag.color,
+    borderColor: tag.color + (on ? 'cc' : '44'),
+    background: tag.color + (on ? '33' : '10'),
+  })
+  if (on) Object.assign(chip.style, PALETTE_UI.tagOptionOn)
+  chip.setAttribute('aria-pressed', on ? 'true' : 'false')
+}
+
+/** The picker: every tag as a chip that toggles on the conversation. */
+function renderTagPicker(state) {
+  var all = tagsOf()
+  if (!all.length) {
+    var empty = document.createElement('div')
+    Object.assign(empty.style, PALETTE_UI.empty)
+    empty.textContent = paletteText('tagsEmpty')
+    state.body.appendChild(empty)
+    return
+  }
+  var assigned = state.targetKind === 'workspace' ? workspaceTags(state.targetId) : sessionTags(state.targetId)
+  var ids = []
+  for (var i = 0; i < assigned.length; i++) ids.push(assigned[i].id)
+  var options = document.createElement('div')
+  Object.assign(options.style, PALETTE_UI.tagOptions)
+  for (var t = 0; t < all.length; t++) {
+    ;(function (tag) {
+      var chip = document.createElement('span')
+      paintTagOption(chip, tag, ids.indexOf(tag.id) >= 0)
+      chip.setAttribute('role', 'button')
+      chip.setAttribute('data-role', 'tag-option')
+      chip.setAttribute('data-tag-id', tag.id)
+      var dot = document.createElement('span')
+      Object.assign(dot.style, PALETTE_UI.tagOptionDot)
+      dot.setAttribute('aria-hidden', 'true')
+      var name = document.createElement('span')
+      name.textContent = tag.name
+      chip.appendChild(dot)
+      chip.appendChild(name)
+      chip.addEventListener('mousedown', function (ev) {
+        ev.preventDefault()
+        ev.stopPropagation()
+        var on = state.targetKind === 'workspace'
+          ? toggleWorkspaceTag(state.targetId, tag.id)
+          : toggleSessionTag(state.targetId, tag.id)
+        state.notice = ''
+        if (state.status) state.status.textContent = ''
+        paintTagOption(chip, tag, on)
+        if (PALETTE.open) renderPalette()
+      })
+      options.appendChild(chip)
+    })(all[t])
+  }
+  state.body.appendChild(options)
+}
+
+/**
+ * A row of colour dots; the picked one wears a light ring.
+ * @param {string} selected - the currently picked colour.
+ * @param {Function} onPick - called with the picked colour.
+ * @returns {Element} the swatch row.
+ */
+function buildColorSwatches(selected, onPick) {
+  var row = document.createElement('div')
+  Object.assign(row.style, PALETTE_UI.tagSwatches)
+  for (var i = 0; i < TAG_COLORS.length; i++) {
+    ;(function (color) {
+      var dot = document.createElement('span')
+      Object.assign(dot.style, PALETTE_UI.tagSwatch, { background: color })
+      if (color === selected) Object.assign(dot.style, PALETTE_UI.tagSwatchOn)
+      dot.setAttribute('role', 'button')
+      dot.setAttribute('data-role', 'tag-color')
+      dot.setAttribute('data-color', color)
+      dot.setAttribute('title', paletteText('tagsColor'))
+      dot.setAttribute('aria-label', paletteText('tagsColor'))
+      dot.addEventListener('mousedown', function (ev) {
+        ev.preventDefault()
+        ev.stopPropagation()
+        onPick(color)
+      })
+      row.appendChild(dot)
+    })(TAG_COLORS[i])
+  }
+  return row
+}
+
+/** The new-tag form: a name field, Add, and the colour picker. */
+function buildTagCreate(state) {
+  var box = document.createElement('div')
+  Object.assign(box.style, PALETTE_UI.tagSection)
+  var title = document.createElement('div')
+  Object.assign(title.style, PALETTE_UI.tagSectionTitle)
+  title.textContent = paletteText('tagsNew')
+  var row = document.createElement('div')
+  Object.assign(row.style, PALETTE_UI.tagCreateRow)
+  var input = document.createElement('input')
+  input.type = 'text'
+  Object.assign(input.style, PALETTE_UI.tagNameInput)
+  input.setAttribute('placeholder', paletteText('tagsNamePlaceholder'))
+  input.setAttribute('aria-label', paletteText('tagsNamePlaceholder'))
+  input.setAttribute('data-role', 'tag-new-name')
+  input.value = state.draftName || ''
+  input.addEventListener('input', function () {
+    state.draftName = String(input.value || '')
+  })
+  input.addEventListener('mousedown', function (ev) {
+    ev.stopPropagation()
+  })
+  input.addEventListener('keydown', function (ev) {
+    ev.stopPropagation()
+    if (ev.key === 'Enter') {
+      ev.preventDefault()
+      submitTagDraft(state, input)
+    } else if (ev.key === 'Escape') {
+      ev.preventDefault()
+      closeTagsWindow()
+    }
+  })
+  var add = document.createElement('span')
+  Object.assign(add.style, PALETTE_UI.configButton)
+  add.textContent = paletteText('tagsAdd')
+  add.setAttribute('role', 'button')
+  add.setAttribute('data-role', 'tag-new-add')
+  add.addEventListener('mousedown', function (ev) {
+    ev.preventDefault()
+    ev.stopPropagation()
+    submitTagDraft(state, input)
+  })
+  row.appendChild(input)
+  row.appendChild(add)
+  var swatches = buildColorSwatches(state.draftColor, function (color) {
+    state.draftColor = color
+    state.draftName = String(input.value || '')
+    renderTags()
+  })
+  box.appendChild(title)
+  box.appendChild(row)
+  box.appendChild(swatches)
+  return box
+}
+
+/** Take the new-tag form's name and colour as one new tag. */
+function submitTagDraft(state, input) {
+  var word = String(input && input.value !== undefined ? input.value : state.draftName).trim()
+  if (!word) {
+    state.notice = paletteText('tagsNameEmpty')
+    renderTags()
+    return
+  }
+  var created = createTag(word, state.draftColor)
+  if (!created) {
+    state.notice = paletteText('tagsDuplicate')
+    renderTags()
+    return
+  }
+  state.draftName = ''
+  state.draftColor = nextTagColor()
+  state.notice = ''
+  renderTags()
+  if (PALETTE.open) renderPalette()
+}
+
+/** The manage view: rename, recolour or delete every tag. */
+function renderTagManage(state) {
+  var all = tagsOf()
+  if (!all.length) {
+    var empty = document.createElement('div')
+    Object.assign(empty.style, PALETTE_UI.empty)
+    empty.textContent = paletteText('tagsEmpty')
+    state.body.appendChild(empty)
+    return
+  }
+  for (var i = 0; i < all.length; i++) {
+    state.body.appendChild(buildTagManageRow(state, all[i]))
+  }
+}
+
+/**
+ * One tag's row in the manage view.
+ * @param {object} state - the popup state.
+ * @param {object} tag - one stored tag.
+ * @returns {Element} the row.
+ */
+function buildTagManageRow(state, tag) {
+  var row = document.createElement('div')
+  Object.assign(row.style, PALETTE_UI.tagManageRow)
+  row.setAttribute('data-role', 'tag-manage-row')
+  row.setAttribute('data-tag-id', tag.id)
+  var line = document.createElement('div')
+  Object.assign(line.style, PALETTE_UI.tagManageLine)
+  var dot = document.createElement('span')
+  dot.style.width = '10px'
+  dot.style.height = '10px'
+  dot.style.flex = '0 0 auto'
+  dot.style.borderRadius = '50%'
+  dot.style.background = tag.color
+  dot.setAttribute('aria-hidden', 'true')
+  var nameInput = document.createElement('input')
+  nameInput.type = 'text'
+  Object.assign(nameInput.style, PALETTE_UI.tagNameInput)
+  nameInput.style.height = '28px'
+  nameInput.value = tag.name
+  nameInput.setAttribute('aria-label', paletteText('tagsManageName'))
+  nameInput.setAttribute('data-role', 'tag-manage-name')
+  nameInput.setAttribute('data-tag-id', tag.id)
+  nameInput.addEventListener('mousedown', function (ev) {
+    ev.stopPropagation()
+  })
+  var settled = false
+  function commit() {
+    if (settled) return
+    settled = true
+    var word = String(nameInput.value || '').trim()
+    if (!word || word === tag.name) {
+      nameInput.value = tag.name
+      settled = false
+      return
+    }
+    var updated = updateTag(tag.id, word, tag.color)
+    if (!updated) {
+      state.notice = paletteText('tagsDuplicate')
+      nameInput.value = tag.name
+      if (state.status) state.status.textContent = state.notice
+      settled = false
+      return
+    }
+    state.notice = ''
+    renderTags()
+    if (PALETTE.open) renderPalette()
+  }
+  nameInput.addEventListener('keydown', function (ev) {
+    ev.stopPropagation()
+    if (ev.key === 'Enter') {
+      ev.preventDefault()
+      commit()
+    } else if (ev.key === 'Escape') {
+      ev.preventDefault()
+      nameInput.value = tag.name
+      settled = false
+    }
+  })
+  nameInput.addEventListener('blur', function () {
+    commit()
+  })
+  var del = document.createElement('span')
+  Object.assign(del.style, PALETTE_UI.reqDelete)
+  del.textContent = '×'
+  del.setAttribute('role', 'button')
+  del.setAttribute('title', paletteText('tagsDelete'))
+  del.setAttribute('aria-label', paletteText('tagsDelete'))
+  del.setAttribute('data-role', 'tag-manage-delete')
+  del.setAttribute('data-tag-id', tag.id)
+  del.addEventListener('mousedown', function (ev) {
+    ev.preventDefault()
+    ev.stopPropagation()
+    removeTag(tag.id)
+    state.notice = ''
+    renderTags()
+    if (PALETTE.open) renderPalette()
+  })
+  line.appendChild(dot)
+  line.appendChild(nameInput)
+  line.appendChild(del)
+  var swatches = buildColorSwatches(tag.color, function (color) {
+    if (color === tag.color) return
+    var word = String(nameInput.value || '').trim() || tag.name
+    var updated = updateTag(tag.id, word, color)
+    if (!updated) {
+      state.notice = paletteText('tagsDuplicate')
+      renderTags()
+      return
+    }
+    state.notice = ''
+    renderTags()
+    if (PALETTE.open) renderPalette()
+  })
+  row.appendChild(line)
+  row.appendChild(swatches)
+  return row
+}
+
+/**
+ * Start a new conversation in the selected row's workspace (or the first
+ * shown workspace) and open it.
+ * @returns {boolean} whether the host request was started.
+ */
+function createSessionInPalette(workspaceId) {
+  if (PALETTE.newSessionBusy) return true
+  var services = taskServices()
+  var sessions = services && services.controller
+  if (!sessions || typeof sessions.create !== 'function') {
+    setPaletteNotice(paletteText('newSessionUnavailable'))
+    return false
+  }
+  var target = String(workspaceId || '')
+  var row = selectedRow()
+  if (!target && row) {
+    var group = workspaceGroupOfRow(row.id)
+    if (group && group.key) target = group.key
+  }
+  if (!target) {
+    for (var i = 0; i < PALETTE.groups.length; i++) {
+      var each = PALETTE.groups[i]
+      if (each.key && !workspaceHidden(each)) {
+        target = each.key
+        break
+      }
+    }
+  }
+  if (!target) {
+    setPaletteNotice(paletteText('newSessionNoWorkspace'))
+    return false
+  }
+  PALETTE.newSessionBusy = true
+  setPaletteNotice(paletteText('newSessionBusy'))
+  Promise.resolve(sessions.create({ workspaceId: target })).then(
+    function (created) {
+      var id = String(created || '')
+      if (!id) throw new Error(paletteText('newSessionUnavailable'))
+      refreshPalette()
+      return applyNewSessionDefault(id).then(function () {
+        PALETTE.newSessionBusy = false
+        openSession(id)
+      })
+    }
+  ).catch(function (error) {
+      PALETTE.newSessionBusy = false
+      var reason = error && error.rpcError && error.rpcError.message
+        ? String(error.rpcError.message)
+        : String(error && error.message ? error.message : error)
+      setPaletteNotice(paletteText('newSessionFailed') + reason)
+  })
+  return true
+}
+
+/**
+ * Fork one conversation through the host, and leave the branch in the list.
+ *
+ * One branch per press: the request is held against the parent while the host
+ * is cutting it, so an impatient second press cannot make two children. The
+ * new conversation is marked like one created here, so it shows even while
+ * still blank, and the list's own subscription repaints when the host
+ * publishes the branch row.
+ * @param {object} summary - the conversation to fork.
+ * @returns {boolean} whether the host request was started.
+ */
+function forkSessionRow(summary) {
+  if (!summary || !summary.id) return false
+  if (PALETTE.forking[summary.id]) return true
+  var services = taskServices()
+  var controller = services && services.controller
+  if (!controller || typeof controller.fork !== 'function') {
+    setPaletteNotice(paletteText('boardForkUnavailable'))
+    return false
+  }
+  PALETTE.forking[summary.id] = true
+  setPaletteNotice(paletteText('boardForkBusy'))
+  var pending
+  try {
+    pending = controller.fork({ sessionId: summary.id, increaseTitle: true })
+  } catch (error) {
+    delete PALETTE.forking[summary.id]
+    setPaletteNotice(paletteText('boardForkFailed'))
+    return false
+  }
+  Promise.resolve(pending).then(
+    function (childId) {
+      delete PALETTE.forking[summary.id]
+      var id = String(childId || '')
+      if (!id) {
+        setPaletteNotice(paletteText('boardForkFailed'))
+        return
+      }
+      refreshPalette()
+      var name = ''
+      for (var i = 0; i < PALETTE.rows.length; i++) {
+        if (PALETTE.rows[i].id === id) {
+          name = String(PALETTE.rows[i].displayTitle || '')
+          break
+        }
+      }
+      setPaletteNotice(paletteText('boardForkDone') + (name || id))
+    },
+    function (error) {
+      delete PALETTE.forking[summary.id]
+      setPaletteNotice(paletteText('boardForkFailed'))
+    }
+  )
+  return true
+}
+
+/**
+ * Move one workspace one place up or down through the host's own order.
+ *
+ * The host's `insertBefore` takes the workspace that should follow the moved
+ * one, so moving down anchors on the workspace after the next one and moving
+ * off the end passes no anchor. The host owns the order, and its publish is
+ * what repaints the window and the sidebar together.
+ * @param {string} key - workspace id to move.
+ * @param {number} delta - -1 up, +1 down.
+ * @returns {boolean} whether a move was requested.
+ */
+function moveWorkspaceByKey(key, delta) {
+  if (PALETTE.mode !== 'workspace' || !key) return false
+  var movable = []
+  for (var i = 0; i < PALETTE.groups.length; i++) {
+    if (PALETTE.groups[i].key) movable.push(PALETTE.groups[i])
+  }
+  var at = -1
+  for (var m = 0; m < movable.length; m++) {
+    if (movable[m].key === key) {
+      at = m
+      break
+    }
+  }
+  if (at < 0) return false
+  var target = at + delta
+  if (target < 0 || target >= movable.length) return false
+  var beforeId
+  if (delta < 0) beforeId = movable[at - 1].key
+  else beforeId = movable[at + 2] ? movable[at + 2].key : undefined
+  return requestWorkspaceMove(key, beforeId)
+}
+
+/**
+ * Ask the host to place one workspace before another, keeping the window and
+ * the configuration dialog in step with the answer.
+ * @param {string} key - workspace id to move.
+ * @param {string|undefined} beforeId - anchor, or undefined for the end.
+ * @returns {boolean} whether the request was started.
+ */
+function requestWorkspaceMove(key, beforeId) {
+  moveWorkspace(key, beforeId, function (error) {
+    if (error) {
+      if (PALETTE.config.open && PALETTE.config.status) setConfigStatus(error)
+      else setPaletteNotice(error)
+      return
+    }
+    setConfigStatus(paletteText('configSynced'))
+    refreshPalette()
+  })
+  return true
+}
+
+/**
+ * A short reason from whatever the host rejected a workspace change with.
+ * @param {unknown} error - the rejection.
+ * @returns {string} the reason text.
+ */
+function workspaceErrorReason(error) {
+  if (error && error.rpcError && error.rpcError.message) return String(error.rpcError.message)
+  if (error && error.error && error.error.message) return String(error.error.message)
+  if (error && error.message) return String(error.message)
+  return String(error || '')
+}
+
+/**
+ * Ask the host's directory picker for a folder and add it as a workspace.
+ * @returns {void}
+ */
+function requestWorkspaceAdd() {
+  if (PALETTE.workspaceBusy) return
+  var services = taskServices()
+  var nav = services && services.nav
+  var api = services && services.workspaceService
+  if (!nav || typeof nav.pickDirectory !== 'function' || !api || typeof api.create !== 'function') {
+    setPaletteNotice(paletteText('workspaceAddUnavailable'))
+    return
+  }
+  PALETTE.workspaceBusy = true
+  setPaletteNotice(paletteText('workspaceAddBusy'))
+  Promise.resolve(nav.pickDirectory()).then(function (path) {
+    if (!path) {
+      PALETTE.workspaceBusy = false
+      refreshPalette()
+      setPaletteNotice(paletteHint())
+      return null
+    }
+    return Promise.resolve(api.create({ path: path })).then(function (view) {
+      PALETTE.workspaceBusy = false
+      refreshPalette()
+      var label = view && (view.title || view.path) ? String(view.title || view.path) : String(path)
+      setPaletteNotice(paletteText('workspaceAdded') + label)
+    })
+  }).catch(function (error) {
+    PALETTE.workspaceBusy = false
+    refreshPalette()
+    setPaletteNotice(paletteText('workspaceAddFailed') + workspaceErrorReason(error))
+  })
+}
+
+/**
+ * Delete one workspace through the host, once the reader confirmed it.
+ * @param {string} key - workspace id to delete.
+ * @param {string} label - its displayed name.
+ * @returns {void}
+ */
+function requestWorkspaceDelete(key, label) {
+  if (PALETTE.workspaceBusy) return
+  var services = taskServices()
+  var api = services && services.workspaceService
+  if (!api || typeof api.delete !== 'function') {
+    PALETTE.deleteConfirm = null
+    setPaletteNotice(paletteText('workspaceDeleteUnavailable'))
+    return
+  }
+  PALETTE.workspaceBusy = true
+  setPaletteNotice(paletteText('workspaceDeleteBusy'))
+  Promise.resolve(api.delete(key)).then(function () {
+    PALETTE.workspaceBusy = false
+    if (PALETTE.deleteConfirm === key) PALETTE.deleteConfirm = null
+    refreshPalette()
+    setPaletteNotice(paletteText('workspaceDeleted') + String(label || key))
+  }).catch(function (error) {
+    PALETTE.workspaceBusy = false
+    PALETTE.deleteConfirm = null
+    refreshPalette()
+    setPaletteNotice(paletteText('workspaceDeleteFailed') + workspaceErrorReason(error))
+  })
+}
+
+/**
  * The blocks to draw, in order, each with its header.
  *
- * Every block is now a single block with one heading, and a row always names
- * its own folder. The folder used to be a container: the browsing block was
- * cut into one block per folder, in the registry's own order, and the folder
- * name was said once on the heading. That made the folder the unit the
- * reader moved in, and it had a cost that only showed up on a busy day — the
- * cap was spent folder by folder in registry order, so a busy folder could
- * take the whole twenty and leave a quiet one with nothing, even when the
- * quiet one held the newest conversations on the list.
- *
- * Flattening it fixes that and simplifies the rest: the browsing block is
- * ordered by recency alone, so the newest conversations are on top whatever
- * folder they are in, and no folder can starve another. The folder is still
- * on every row, just said per row instead of once per block.
- *
- * The "More" seat is drawn as soon as anything is behind it, not only once
- * it has been opened: it is the row that says there is more, so hiding it
- * until the reader has already found the rest would be hiding the sign. Its
- * count is what is still behind it, which reaches zero as the reader walks
- * the block out.
- * @returns {Array<object>} `{kind, label, count, rows}` per block.
+ * With a workspace registry every workspace is one fixed block, in the
+ * registry's order, and its rows stay in the fixed order the ledger gave
+ * them. A host without workspaces keeps the older attention-block layout.
+ * The workspace layout shows each workspace's conversations touched today
+ * (plus the one on screen), with no More seat: older history is reachable
+ * through search rather than a paging seat.
+ * @returns {Array<object>} `{kind, label, info, count, rows}` per block.
  */
 function paletteSections() {
+  var needle = paletteQuery()
+  if (PALETTE.mode === 'workspace') {
+    var groups = []
+    for (var w = 0; w < PALETTE.groups.length; w++) {
+      var group = PALETTE.groups[w]
+      var hidden = workspaceHidden(group)
+      if (hidden && !needle) continue
+      var wsMatch = !!needle && group.label.toLowerCase().indexOf(needle) >= 0
+      var rowsForGroup = group.rows
+      if (needle && !wsMatch) {
+        rowsForGroup = group.rows.filter(function (row) {
+          return titleMatches(row, needle)
+        })
+        if (!rowsForGroup.length) continue
+      }
+      var shownRows = needle ? rowsForGroup.slice() : workspaceVisibleRows(group)
+      if (!shownRows.length) continue
+      groups.push({
+        kind: 'workspace',
+        key: group.key,
+        label: group.label,
+        info: workspaceAttentionInfo(shownRows),
+        rows: shownRows,
+        total: rowsForGroup.length,
+      })
+    }
+    return groups
+  }
   var sections = []
+  if (needle) {
+    function keep(row) {
+      return titleMatches(row, needle)
+    }
+    var base = PALETTE.searchPool || PALETTE.pool
+    var matched = base.filter(keep)
+    var mine = []
+    var live = []
+    var recent = []
+    for (var m = 0; m < matched.length; m++) {
+      var block = attentionOf(matched[m])
+      if (block === 'mine') mine.push(matched[m])
+      else if (block === 'live') live.push(matched[m])
+      else recent.push(matched[m])
+    }
+    mine.sort(function (x, y) {
+      var gap = waitedSince(x) - waitedSince(y)
+      if (gap) return gap
+      return x.id < y.id ? -1 : x.id > y.id ? 1 : 0
+    })
+    if (mine.length) {
+      sections.push({ kind: 'mine', label: paletteText('groupMine'), rows: mine })
+    }
+    if (live.length) {
+      sections.push({ kind: 'live', label: paletteText('groupLive'), rows: live })
+    }
+    if (recent.length) {
+      sections.push({
+        kind: 'recent',
+        label: paletteText(PALETTE.stale ? 'groupHistory' : 'groupRecent'),
+        rows: recent,
+      })
+    }
+    return sections
+  }
   if (PALETTE.mine.length) {
     sections.push({ kind: 'mine', label: paletteText('groupMine'), rows: PALETTE.mine.slice() })
   }
@@ -1116,10 +5011,9 @@ function paletteSections() {
  * @returns {void}
  */
 function rebuildRows() {
-  // The folder index is what the cutting is done against, so it is read
-  // here rather than in the painter: the blocks and the chips a row draws
-  // then come from one reading of the registry and cannot disagree.
-  PALETTE.folders = folderIndex()
+  var pins = pinnedSessionIds()
+  PALETTE.pinned = Object.create(null)
+  for (var p = 0; p < pins.length; p++) PALETTE.pinned[pins[p]] = true
   var sections = paletteSections()
   var rows = []
   for (var i = 0; i < sections.length; i++) {
@@ -1139,43 +5033,35 @@ function rebuildRows() {
  * where they are however long a name is, and every name starts at the same
  * x after the state gutter.
  *
- * There is no folder track in front of the name, and that is the point of
- * the layout: a track sized off the folder names on screen would be 0 wide
- * until the reader pressed `d` and full width afterwards, and every row
- * already on screen would move sideways with it. A folder that still needs
- * naming rides inside the name cell instead (`PALETTE_UI.folderPrefix`), so
- * there is no column here that a press can resize.
+ * There is no folder track in front of the name: the workspace heading above
+ * the rows names it once, so no track of the row grid can resize when a group
+ * changes.
  *
- * The tag track only exists when the conversation on screen is one of the
- * rows on screen: otherwise the tracks behind it would be pushed one column
- * to the right for a column nobody fills.
+ * The tracks are fixed: state, name, quick actions, stage, turns and time.
  * @returns {string} a `grid-template-columns` value.
  */
 function rowColumns() {
   var tracks = PALETTE.tracks
-  var columns = [tracks.status, 'minmax(0, 1fr)']
-  // The stage column is always present (an idle row still shows a seat to
-  // click), and the tag column comes and goes with `hereOn`.
-  if (PALETTE.hereOn) columns.push(tracks.here)
-  columns.push(tracks.phase, tracks.turns, tracks.meta)
-  return columns.join(' ')
+  return [tracks.status, 'minmax(0, 1fr)', tracks.actions, tracks.tags, tracks.turns, tracks.meta].join(' ')
+}
+
+/**
+ * The widest the conversation title track may grow before it ellipsises,
+ * leaving room for the remaining columns in the configured panel width.
+ * @returns {string} a CSS length.
+ */
+function nameColumnMax() {
+  return Math.max(120, Math.min(320, settings.paletteWidth - 470)) + 'px'
 }
 
 /**
  * The grid column one cell belongs to, on this repaint.
  *
- * The state is column 1 and the name column 2; the tag column comes and goes
- * with `hereOn`, so every cell after it sits one place further left on a
- * repaint that does not carry one. Hard-coded numbers would leave a hole in
- * every row of the list.
- * @param {string} name - one of `status`, `name`, `here`, `phase`, `turns`, `meta`.
+ * @param {string} name - one of `status`, `name`, `actions`, `tags`, `turns`, `meta`.
  * @returns {string} the column, as a grid line number.
  */
 function columnOf(name) {
   var at = ROW_CELLS.indexOf(name)
-  // `here` is the only optional cell; dropping it moves everything after it
-  // one place left.
-  if (!PALETTE.hereOn && at > ROW_CELLS.indexOf('here')) at -= 1
   return String(at + 1)
 }
 
@@ -1213,11 +5099,11 @@ function widestCell(cells) {
 function fitColumns() {
   var columns = PALETTE.columns
   PALETTE.tracks = {
-    here: widestCell(columns.here) + 'px',
-    phase: widestCell(columns.phase) + 'px',
+    tags: widestCell(columns.tags) + 'px',
     status: widestCell(columns.status) + 'px',
-    turns: widestCell(columns.turns) + 'px',
+    turns: Math.max(widestCell(columns.turns), turnsColumnFloor()) + 'px',
     meta: widestCell(columns.meta) + 'px',
+    actions: widestCell(columns.actions) + 'px',
   }
   var template = rowColumns()
   if (template === PALETTE.template) return
@@ -1231,19 +5117,54 @@ function fitColumns() {
 }
 
 /**
- * Whether a row in this block has to name its own folder.
+ * The narrowest the turn-count column may be.
  *
- * Every block does now. A folder is a label on a row rather than a container
- * around rows (see `paletteSections`), so there is no heading left that
- * could say it once for the rows under it. This stays a function rather than
- * an inline `true` so the one place that decides it is still named, and so
- * a future block that genuinely does not need the prefix has somewhere
- * obvious to say so.
- * @param {object} section - the block this row is drawn under.
- * @returns {boolean} whether the row names its own folder.
+ * Counts are read asynchronously, so the first paint has cells without text.
+ * Reserving room for a two-digit count here means the cells that land later
+ * fill in place instead of widening the column and shifting every row.
+ * @returns {number} width in pixels, 0 when there is no list to measure in.
  */
-function namesOwnFolder(section) {
-  return !!section
+function turnsColumnFloor() {
+  if (!PALETTE.list) return 0
+  var probe = document.createElement('span')
+  Object.assign(probe.style, PALETTE_UI.turns)
+  probe.style.position = 'absolute'
+  probe.style.visibility = 'hidden'
+  probe.textContent = '99 ' + paletteText('turnUnit')
+  PALETTE.list.appendChild(probe)
+  var width = probe.scrollWidth || 0
+  if (probe.parentNode) probe.parentNode.removeChild(probe)
+  return width
+}
+
+/**
+ * Measure the columns again, on the next frame.
+ *
+ * An incremental paint (a landed turn count) must not force a synchronous
+ * layout in the middle of whatever the host was doing; coalescing onto one
+ * frame also turns a burst of landings into one measurement.
+ * @returns {void}
+ */
+function scheduleFit() {
+  if (PALETTE.fitRaf) return
+  if (typeof window.requestAnimationFrame !== 'function') {
+    fitColumns()
+    return
+  }
+  PALETTE.fitRaf = window.requestAnimationFrame(function () {
+    PALETTE.fitRaf = 0
+    if (!PALETTE.open || !PALETTE.list) return
+    fitColumns()
+  })
+}
+
+/** Drop a column re-fit that was waiting for the next frame. */
+function cancelScheduledFit() {
+  if (!PALETTE.fitRaf) return
+  if (typeof window.cancelAnimationFrame === 'function') {
+    window.cancelAnimationFrame(PALETTE.fitRaf)
+  }
+  PALETTE.fitRaf = 0
 }
 
 /**
@@ -1263,15 +5184,20 @@ function buildRow(summary, index, section) {
   var selected = index === PALETTE.index && !PALETTE.onMore
   var row = document.createElement('div')
   Object.assign(row.style, PALETTE_UI.row)
+  row.className = 'dshv-task-row'
   // Row spacing is the preference; the horizontal padding is chrome.
   row.style.paddingTop = settings.paletteRow + 'px'
   row.style.paddingBottom = settings.paletteRow + 'px'
   row.style.gridTemplateColumns = rowColumns()
-  if (selected) Object.assign(row.style, PALETTE_UI.rowActive)
   // A row in a block that is only there to be glanced at is dimmed as a
   // whole. The block answers "what is moving", and nothing in it needs the
   // reader; at full weight a list of them reads as a list of demands.
   if (section && section.kind === 'live') Object.assign(row.style, PALETTE_UI.rowLive)
+  var liveStatus = statusOf(summary)
+  if (liveStatus && liveStatus.key === 'done') {
+    row.setAttribute('data-unread', 'true')
+    Object.assign(row.style, PALETTE_UI.rowUnread)
+  }
   row.setAttribute('role', 'option')
   row.setAttribute('aria-selected', selected ? 'true' : 'false')
   row.setAttribute('data-session-id', summary.id)
@@ -1282,102 +5208,92 @@ function buildRow(summary, index, section) {
     var title = document.createElement('span')
     Object.assign(title.style, PALETTE_UI.title)
     title.style.gridColumn = columnOf('name')
-    // The folder rides in front of the name. It is the only thing on the row
-    // that says where the conversation lives — the folder stopped being a
-    // container around rows, so no heading says it for a group any more.
-    //
-    // It goes inside the name cell rather than in a column of its own for the
-    // reason the column was dropped: a column is a track every row pays for,
-    // and one fitted to the names on screen changes width the moment `d`
-    // brings the "More" block in — moving every row already on screen. Text
-    // in the cell it belongs to costs the rows that do not carry one nothing
-    // at all. While a row is being renamed the prefix is not drawn: the input
-    // replaces the whole name cell.
-    var folder = PALETTE.folders[summary.id]
-    if (namesOwnFolder(section) && folder && folder.label) {
-      var where = document.createElement('span')
-      Object.assign(where.style, PALETTE_UI.folderPrefix)
-      where.textContent = folder.label
-      where.setAttribute('data-role', 'folder')
-      title.appendChild(where)
+    title.style.maxWidth = nameColumnMax()
+    if (summary.id === PALETTE.here) {
+      var tag = document.createElement('span')
+      Object.assign(tag.style, PALETTE_UI.here)
+      tag.textContent = paletteText('current')
+      tag.setAttribute('data-role', 'here')
+      title.appendChild(tag)
     }
     var named = document.createElement('span')
     Object.assign(named.style, PALETTE_UI.nameText)
     named.setAttribute('data-role', 'nameText')
-    named.textContent = summary.displayTitle || summary.id
+    named.textContent = summary.displayTitle || (summary.blank ? paletteText('untitledSession') : summary.id)
     title.appendChild(named)
+    if (PALETTE.mode === 'workspace' && PALETTE.pinned[summary.id]) {
+      var pin = document.createElement('span')
+      Object.assign(pin.style, PALETTE_UI.pinSuffix)
+      pin.textContent = paletteText('pinned')
+      pin.setAttribute('data-role', 'pin')
+      title.appendChild(pin)
+    }
     row.appendChild(title)
   }
 
-  // "Where you are" is a cell of the row, not a prefix on its name: the
-  // name then starts at the same x as every other name, and a long one is
-  // not cut short by a tag it did not ask for. The row order is left alone
-  // now — the window opens with the selection on this row instead of
-  // moving it to the top — so this chip is the only thing that says why.
-  //
-  // The folder prefix is the opposite trade and is deliberately not
-  // contradicted here: it names where a conversation lives, which no heading
-  // says any more now that the folder is a per-row label, and it rides
-  // inside the name cell. This chip is about this row — "you are here" — and
-  // exactly one row on the whole list can be it, so there is nothing to save
-  // by indenting every name for it.
-  if (summary.id === PALETTE.here) {
-    var tag = document.createElement('span')
-    Object.assign(tag.style, PALETTE_UI.here)
-    tag.style.gridColumn = columnOf('here')
-    tag.textContent = paletteText('current')
-    row.appendChild(tag)
-    PALETTE.columns.here.push(tag)
-  }
-
-  // The stage control. Every row lays out the whole vocabulary and lights
-  // the stage that is marked, so the reader never has to hold the set or its
-  // order in their head — and an unmarked conversation reads as three dim
-  // words rather than as a placeholder character that says nothing.
-  //
-  // Each word is its own button, and the press is stopped so marking a stage
-  // never doubles as switching to that conversation, which is what the rest
-  // of the row does.
-  var stage = PHASES_MODEL.get(summary.id)
-  var stageBox = document.createElement('span')
-  Object.assign(stageBox.style, PALETTE_UI.stageBox)
-  stageBox.style.gridColumn = columnOf('phase')
-  for (var s = 0; s < PHASES.length; s++) {
-    var each = PHASES[s]
-    var lit = each === stage
-    var word = document.createElement('span')
-    Object.assign(word.style, PALETTE_UI.stage)
-    if (lit) {
-      Object.assign(
-        word.style,
-        PALETTE_UI.stageOn,
-        PALETTE_UI['stageOn' + each[0].toUpperCase() + each.slice(1)]
-      )
+  // The tag button: the conversation's tags when it has any, else the word
+  // that opens the picker. The press is stopped so tagging never doubles as
+  // switching to that conversation.
+  var tagButton = document.createElement('span')
+  Object.assign(tagButton.style, PALETTE_UI.tagButton)
+  tagButton.style.gridColumn = columnOf('tags')
+  tagButton.setAttribute('role', 'button')
+  tagButton.setAttribute('data-role', 'row-tags')
+  tagButton.setAttribute('title', paletteText('tagsButtonHint'))
+  tagButton.setAttribute('aria-label', paletteText('tagsButtonHint'))
+  var assignedTags = sessionTags(summary.id)
+  if (!assignedTags.length) {
+    tagButton.textContent = paletteText('tagsButton')
+  } else {
+    tagButton.style.borderColor = 'transparent'
+    tagButton.style.padding = '0'
+    for (var s = 0; s < assignedTags.length && s < 2; s++) {
+      var assignedTag = assignedTags[s]
+      var chip = document.createElement('span')
+      Object.assign(chip.style, PALETTE_UI.tagChip, {
+        color: assignedTag.color,
+        borderColor: assignedTag.color + '55',
+        background: assignedTag.color + '1c',
+      })
+      chip.textContent = assignedTag.name
+      chip.setAttribute('data-role', 'row-tag')
+      chip.setAttribute('data-tag-id', assignedTag.id)
+      tagButton.appendChild(chip)
     }
-    word.textContent = paletteText('phase' + each[0].toUpperCase() + each.slice(1))
-    word.setAttribute('title', lit ? paletteText('phaseUnmark') : paletteText('phaseHint'))
-    // Bound by value, not by the loop variable: `each` is `var`-scoped and
-    // would otherwise be the last stage by the time a press arrives.
-    word.addEventListener('mousedown', stageHandler(summary.id, each))
-    stageBox.appendChild(word)
+    if (assignedTags.length > 2) {
+      var more = document.createElement('span')
+      Object.assign(more.style, PALETTE_UI.tagChip, { color: UI_INK.inkSoft, borderColor: UI_INK.line })
+      more.textContent = '+' + (assignedTags.length - 2)
+      tagButton.appendChild(more)
+    }
   }
-  row.appendChild(stageBox)
-  PALETTE.columns.phase.push(stageBox)
+  tagButton.addEventListener('mousedown', function (ev) {
+    ev.preventDefault()
+    ev.stopPropagation()
+    var name = summary.displayTitle || paletteText('untitledSession')
+    openTagsWindow('session', summary.id, name)
+  })
+  row.appendChild(tagButton)
+  PALETTE.columns.tags.push(tagButton)
 
-  // The state chip carries the clock of a turn in flight: the state and how
-  // long it has been going are one fact about the row, so they read as one
-  // chip. The start is the one this plugin watched begin; a turn it met
-  // mid-flight has none, and its chip keeps the plain state rather than a
-  // clock counting from the moment the window opened.
+  // The state chip is the status word alone; how long a turn has been going
+  // belongs in the time column, where "x 分钟前" already sits. The start is the
+  // one this plugin watched begin; a turn it met mid-flight has none, so the
+  // time column keeps the plain relative time.
   var status = statusOf(summary)
+  var liveSince = status && statusIsLive(status) ? runSince(summary.id) : 0
   if (status) {
     var chip = document.createElement('span')
     Object.assign(chip.style, PALETTE_UI.status, PALETTE_UI['status' + status.key[0].toUpperCase() + status.key.slice(1)])
     chip.style.gridColumn = columnOf('status')
-    var since = statusIsLive(status) ? runSince(summary.id) : 0
-    var elapsed = since ? elapsedText(Date.now() - since) : ''
-    chip.textContent = elapsed ? status.text + ' · ' + elapsed : status.text
-    chip.setAttribute('title', elapsed ? paletteText('elapsedFor') + ' ' + elapsed : status.text)
+    chip.setAttribute('title', status.key === 'done' ? paletteText('statusDoneHint') : status.text)
+    var dot = document.createElement('span')
+    Object.assign(dot.style, PALETTE_UI.statusDot)
+    dot.setAttribute('aria-hidden', 'true')
+    chip.appendChild(dot)
+    var chipLabel = document.createElement('span')
+    chipLabel.textContent = status.text
+    chip.appendChild(chipLabel)
     row.appendChild(chip)
     PALETTE.columns.status.push(chip)
     // The opening beat points at this chip if the turn finished while the
@@ -1385,33 +5301,58 @@ function buildRow(summary, index, section) {
     // knows which status a chip stands for — a later lookup would be reading
     // the same answer twice and could disagree with the paint.
     if (status.key === 'done') PALETTE.doneChips.push(chip)
-    // The clock is registered on the stamp, not on the text: a turn that has
-    // been going for forty seconds shows the plain state now and must still
-    // pick up its first minute while the window is open. Registering only
-    // rows that already had something to show would leave that chip frozen
-    // at the bare state for as long as the window stayed up.
-    if (since) PALETTE.clocks.push({ chip: chip, label: status.text, since: since })
   }
 
   var when = relativeTime(summary.updatedAt)
   var turns = turnsOf(summary)
-  if (turns !== null) {
-    var count = document.createElement('span')
-    Object.assign(count.style, PALETTE_UI.turns)
-    count.style.gridColumn = columnOf('turns')
-    count.textContent = turns + ' ' + paletteText('turnUnit')
-    count.setAttribute('title', turns + ' ' + paletteText('turnUnit'))
-    row.appendChild(count)
-    PALETTE.columns.turns.push(count)
+  // The cell is always drawn, empty while the count is still on its way: the
+  // column is reserved for it, so the landed number fills this cell rather
+  // than inserting a cell and re-fitting the list under the reader.
+  var count = document.createElement('span')
+  Object.assign(count.style, PALETTE_UI.turns)
+  count.style.gridColumn = columnOf('turns')
+  var turnsText = turns === null ? '' : turns + ' ' + paletteText('turnUnit')
+  count.textContent = turnsText
+  if (turnsText) count.setAttribute('title', turnsText)
+  row.appendChild(count)
+  PALETTE.columns.turns.push(count)
+  PALETTE.turnCells[summary.id] = count
+  var metaText = when
+  if (liveSince) {
+    var elapsed = elapsedText(Date.now() - liveSince)
+    if (elapsed) metaText = paletteText('elapsedFor') + ' ' + elapsed
   }
-  if (when) {
+  if (when || liveSince) {
     var meta = document.createElement('span')
     Object.assign(meta.style, PALETTE_UI.meta)
     meta.style.gridColumn = columnOf('meta')
-    meta.textContent = when
+    meta.textContent = metaText
+    meta.setAttribute('title', metaText)
     row.appendChild(meta)
     PALETTE.columns.meta.push(meta)
+    if (liveSince) {
+      // The clock is registered on the stamp, not on the text: a turn still
+      // inside its first minute shows the plain relative time now and must
+      // pick up its first minute while the window is open.
+      PALETTE.clocks.push({ chip: chip, meta: meta, when: when || '', since: liveSince })
+    }
   }
+
+  var actions = document.createElement('span')
+  Object.assign(actions.style, PALETTE_UI.rowActions)
+  actions.style.gridColumn = columnOf('actions')
+  actions.setAttribute('data-role', 'row-actions')
+  actions.appendChild(buildRowAction(paletteText('rowFork'), 'row-fork', paletteText('rowForkHint'), 'fork', function () {
+    forkSessionRow(summary)
+  }))
+  actions.appendChild(buildRowAction(paletteText('rowArchive'), 'row-archive', paletteText('paletteArchive'), 'archive', function () {
+    archiveRow(summary.id)
+  }))
+  actions.appendChild(buildRowAction(paletteText('rowHide'), 'row-hide', paletteText('rowHideHint'), 'hide', function () {
+    hideSessionRow(summary)
+  }))
+  row.appendChild(actions)
+  PALETTE.columns.actions.push(actions)
 
   // Each row is one CSS-grid row. The DOM stays in its semantic order
   // (name first), while the explicit columns put status in column 1; without
@@ -1419,6 +5360,7 @@ function buildRow(summary, index, section) {
   // into an implicit second row after the cursor has passed column 1. That
   // makes only status-bearing rows twice as tall.
   for (var c = 0; c < row.children.length; c++) row.children[c].style.gridRow = '1'
+  paintRowSelection(row, selected)
 
   row.addEventListener('mousedown', function (ev) {
     ev.preventDefault()
@@ -1426,6 +5368,92 @@ function buildRow(summary, index, section) {
     openSession(summary.id)
   })
   return row
+}
+
+/**
+ * Put one row into the selected or resting look.
+ *
+ * Selection is painted in place while the cursor moves, so both halves have
+ * to be cleared here: the active background and its left bar, the title's
+ * weight and colour, and the action buttons' contrast.
+ * @param {Element} row - the row element.
+ * @param {boolean} selected - whether the cursor is on this row.
+ * @returns {void}
+ */
+function paintRowSelection(row, selected) {
+  if (!row) return
+  if (selected) {
+    Object.assign(row.style, PALETTE_UI.rowActive)
+  } else {
+    row.style.background = ''
+    row.style.boxShadow = row.getAttribute && row.getAttribute('data-unread') === 'true'
+      ? PALETTE_UI.rowUnread.boxShadow
+      : ''
+  }
+  var title = row.children && row.children[0]
+  if (title && title.style && title.tagName !== 'INPUT') {
+    Object.assign(title.style, PALETTE_UI.title)
+    title.style.fontWeight = selected ? '500' : ''
+    if (selected) Object.assign(title.style, PALETTE_UI.titleActive)
+  }
+  var actions = null
+  for (var i = 0; i < row.children.length; i++) {
+    var child = row.children[i]
+    if (child.getAttribute && child.getAttribute('data-role') === 'row-actions') {
+      actions = child
+      break
+    }
+  }
+  if (actions) actions.style.color = selected ? UI_INK.ink : UI_INK.inkFaint
+}
+
+var ROW_GLYPHS = {
+  fork: 'M7 4v16M7 12c0-4.5 3.5-7.5 8-7.5M15 4.5l2.5 2.5-2.5 2.5',
+  archive: 'M4 7h16v13H4zM3 4h18v3H3zM9 12h6',
+  hide: 'M3 3l18 18M10.6 6.2A9.5 9.5 0 0 1 12 6c7 0 10 6 10 6a17 17 0 0 1-3.2 3.8M6.3 6.8A16.8 16.8 0 0 0 2 12s3 6 10 6c1.2 0 2.3-.2 3.4-.5M9.9 9.9a3 3 0 0 0 4.2 4.2',
+}
+
+/**
+ * One small icon button in the row's action cell. The press is stopped so it
+ * never doubles as opening the conversation.
+ * @param {string} label - accessible name.
+ * @param {string} role - data-role marker.
+ * @param {string} hint - title / aria label.
+ * @param {string} icon - glyph key.
+ * @param {Function} handler - called on mousedown.
+ * @returns {Element} the button.
+ */
+function buildRowAction(label, role, hint, icon, handler) {
+  var button = document.createElement('span')
+  Object.assign(button.style, PALETTE_UI.rowAction)
+  button.className = 'dshv-task-action'
+  button.setAttribute('data-role', role)
+  button.setAttribute('title', hint)
+  button.setAttribute('aria-label', hint)
+  if (typeof document.createElementNS === 'function') {
+    var svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg')
+    svg.setAttribute('width', '15')
+    svg.setAttribute('height', '15')
+    svg.setAttribute('viewBox', '0 0 24 24')
+    svg.setAttribute('fill', 'none')
+    svg.setAttribute('stroke', 'currentColor')
+    svg.setAttribute('stroke-width', '1.7')
+    svg.setAttribute('stroke-linecap', 'round')
+    svg.setAttribute('stroke-linejoin', 'round')
+    svg.setAttribute('aria-hidden', 'true')
+    var path = document.createElementNS('http://www.w3.org/2000/svg', 'path')
+    path.setAttribute('d', ROW_GLYPHS[icon] || '')
+    svg.appendChild(path)
+    button.appendChild(svg)
+  } else {
+    button.textContent = label
+  }
+  button.addEventListener('mousedown', function (ev) {
+    ev.preventDefault()
+    ev.stopPropagation()
+    handler()
+  })
+  return button
 }
 
 /**
@@ -1443,6 +5471,7 @@ function buildRenameInput() {
   input.type = 'text'
   Object.assign(input.style, PALETTE_UI.renameInput)
   input.style.gridColumn = columnOf('name')
+  input.style.maxWidth = nameColumnMax()
   input.value = PALETTE.renaming.value
   input.setAttribute('aria-label', paletteText('paletteRename'))
   input.addEventListener('input', function () {
@@ -1559,13 +5588,45 @@ function commitRename() {
 function archiveSelected() {
   var row = selectedRow()
   if (!row) return false
+  return archiveRow(row.id)
+}
+
+/**
+ * Archive one conversation through the host, by id.
+ * @param {string} id - session id.
+ * @returns {boolean} whether a request was started.
+ */
+function archiveRow(id) {
+  if (!id) return false
   setPaletteNotice(paletteText('archiveBusy'))
-  archiveSession(row.id, function (error) {
+  archiveSession(id, function (error) {
     if (error) {
       setPaletteNotice(error)
       return
     }
-    if (state.debug) console.log('[dsh-vim] archived', row.id)
+    if (state.debug) console.log('[dsh-vim] archived', id)
+    refreshPalette()
+  })
+  return true
+}
+
+/**
+ * Toggle the host pin on the selected row.
+ *
+ * Pinning lifts the row to the top of its workspace; unpinning puts it back
+ * at the place the fixed order ledger always kept for it. The host owns the
+ * pin record, so the sidebar and this window never disagree about it.
+ * @returns {boolean} whether there was a row to toggle.
+ */
+function togglePinSelected() {
+  var row = selectedRow()
+  if (!row) return false
+  var pinned = !!PALETTE.pinned[row.id]
+  setSessionPinned(row.id, !pinned, function (error) {
+    if (error) {
+      setPaletteNotice(error)
+      return
+    }
     refreshPalette()
   })
   return true
@@ -1593,9 +5654,9 @@ function setPaletteNotice(text) {
  * @returns {void}
  */
 function resetPaintScratch() {
-  PALETTE.tracks = { here: 'auto', phase: 'auto', status: 'auto', turns: 'auto', meta: 'auto' }
+  PALETTE.tracks = { tags: 'auto', status: 'auto', turns: 'auto', meta: 'auto', actions: 'auto' }
   PALETTE.template = ''
-  PALETTE.columns = { here: [], phase: [], status: [], turns: [], meta: [] }
+  PALETTE.columns = { tags: [], status: [], turns: [], meta: [], actions: [] }
   PALETTE.clocks = []
   /**
    * The "just finished" chips of this repaint, in draw order.
@@ -1605,10 +5666,88 @@ function resetPaintScratch() {
    * selector would be a second reading of what `buildRow` already knew.
    */
   PALETTE.doneChips = []
+  PALETTE.nodesById = Object.create(null)
+  PALETTE.turnCells = Object.create(null)
+  PALETTE.moreHeader = null
+  cancelScheduledFit()
+}
+
+/**
+ * What the window would be drawing right now, as one string.
+ *
+ * The feeds can announce a change that touches nothing on screen. Comparing
+ * this against the last paint lets a no-op update skip the whole DOM rebuild
+ * and its column measurement. The selection is deliberately left out: it is
+ * painted in place and must not turn a feed tick into a rebuild.
+ * @returns {string} the painted content.
+ */
+/** Last settings text, keyed by the (immutable) settings object it came from. */
+var settingsSig = { value: null, text: '' }
+
+/** One row's tags, flattened for the paint signature. */
+function rowTagSignature(id) {
+  var list = sessionTags(id)
+  var parts = []
+  for (var i = 0; i < list.length; i++) parts.push(list[i].id + ':' + list[i].name + ':' + list[i].color)
+  return parts.join(',')
+}
+
+function paletteSignature() {
+  var settingsText
+  if (settingsSig.value === settings) {
+    settingsText = settingsSig.text
+  } else {
+    settingsText = JSON.stringify(settings)
+    settingsSig.value = settings
+    settingsSig.text = settingsText
+  }
+  var parts =
+    settingsText + '\u0002' + PALETTE.here + '\u0002' + PALETTE.mode + '\u0002' + PALETTE.query
+    + '\u0002' + JSON.stringify(PALETTE.hiddenWorkspaces) + '\u0002' + paletteHeadline()
+    + '\u0002' + PALETTE.rows.length + '\u0002' + PALETTE.pool.length
+    + '\u0002' + PALETTE.view
+    + '\u0002' + (PALETTE.visibility && PALETTE.visibility.prev
+      ? PALETTE.visibility.prev.day + ':' + PALETTE.visibility.prev.ids.length
+      : '')
+  for (var i = 0; i < PALETTE.rows.length; i++) {
+    var row = PALETTE.rows[i]
+    var status = statusOf(row)
+    var turns = turnsOf(row)
+    parts += '\u0002' + row.id + '\u0001' + String(row.displayTitle || '') + '\u0001'
+      + String(Number(row.updatedAt) || 0) + '\u0001' + (status ? status.key + ':' + status.text : '')
+      + '\u0001' + rowTagSignature(row.id) + '\u0001'
+      + (turns === null ? '' : String(turns)) + '\u0001' + (PALETTE.pinned[row.id] ? '1' : '')
+  }
+  for (var s = 0; s < PALETTE.sections.length; s++) {
+    var section = PALETTE.sections[s]
+    parts += '\u0002[' + section.kind + ':' + (section.label || '')
+      + ':' + (section.info || '')
+      + ':' + (section.count === undefined ? '' : section.count)
+      + ':' + (section.key ? String(requirementCount(section.key)) : '') + ']'
+  }
+  return parts
+}
+
+/** Paint the header's restore / back-to-today toggle from the visibility store. */
+function paintRestoreButton() {
+  var button = PALETTE.restoreButton
+  if (!button) return
+  var st = PALETTE.visibility
+  var restore = PALETTE.view === 'restore'
+  var hasPrev = prevIds(st).length > 0
+  button.style.display = hasPrev || restore ? '' : 'none'
+  var text = paletteText(restore ? 'restoreToday' : 'restoreLast')
+  if (button.textContent !== text) button.textContent = text
+  var hint = paletteText('restoreHintDay')
+  if (st && st.prev && st.prev.day) hint = hint.replace('{day}', st.prev.day)
+  if (button.getAttribute('title') !== hint) {
+    button.setAttribute('title', hint)
+    button.setAttribute('aria-label', hint)
+  }
 }
 
 /** Repaint the list from `PALETTE.sections`; cheap enough at this size. */
-function renderPalette() {
+function renderPalette(signature) {
   if (!PALETTE.list) return
   var list = PALETTE.list
   list.textContent = ''
@@ -1616,14 +5755,8 @@ function renderPalette() {
   PALETTE.nodes = []
   var onScreen = currentSession()
   PALETTE.here = onScreen ? onScreen.id : ''
-  // The tag column is a column of the whole list, so it is decided before a
-  // row is drawn, not by one: a conversation on screen that the filters kept
-  // off the list leaves every row its plain three columns rather than a hole
-  // where the tag would have been.
-  PALETTE.hereOn = PALETTE.rows.some(function (row) {
-    return row.id === PALETTE.here
-  })
   resetPaintScratch()
+  paintRestoreButton()
   var total = PALETTE.pool.length
   if (PALETTE.label) PALETTE.label.textContent = paletteHeadline()
   if (PALETTE.count) {
@@ -1638,15 +5771,17 @@ function renderPalette() {
   if (!PALETTE.rows.length) {
     var empty = document.createElement('div')
     Object.assign(empty.style, PALETTE_UI.empty)
-    empty.textContent = paletteText('tasksEmpty')
+    empty.textContent = paletteQuery() ? paletteText('searchEmpty') : paletteText('tasksEmpty')
     list.appendChild(empty)
+    PALETTE.painted = signature || paletteSignature()
+    PALETTE.activeIndex = PALETTE.index
+    PALETTE.activeOnMore = PALETTE.onMore
     return
   }
   // Headers are drawn between the rows they label, and the row index is
   // carried alongside: the selection counts conversations, not elements, so
   // `PALETTE.nodes` is what "the selected row" means from here on. Every
-  // block is labelled now — there is no unlabelled "plain" block left, since
-  // the folder stopped being a container and became a per-row label.
+  // block has its own heading — a workspace, a legacy block, or More.
   var at = 0
   for (var i = 0; i < PALETTE.sections.length; i++) {
     var section = PALETTE.sections[i]
@@ -1655,6 +5790,7 @@ function renderPalette() {
       var node = buildRow(section.rows[j], at, section)
       list.appendChild(node)
       PALETTE.nodes.push(node)
+      PALETTE.nodesById[section.rows[j].id] = node
       at++
     }
   }
@@ -1669,6 +5805,9 @@ function renderPalette() {
   if (donePulse.start) {
     paintDonePulse(donePulseAmount((Date.now() - donePulse.start) / DONE_PULSE_MS))
   }
+  PALETTE.painted = signature || paletteSignature()
+  PALETTE.activeIndex = PALETTE.index
+  PALETTE.activeOnMore = PALETTE.onMore
 }
 
 /**
@@ -1680,6 +5819,7 @@ function renderPalette() {
  * @returns {boolean} whether more conversations are behind the seat.
  */
 function moreReachable() {
+  if (PALETTE.mode === 'workspace') return false
   return PALETTE.olderShown < PALETTE.older.length
 }
 
@@ -1699,15 +5839,108 @@ function moreReachable() {
 function buildSectionHeader(section) {
   var header = document.createElement('div')
   Object.assign(header.style, PALETTE_UI.sectionHeader)
-  if (section.kind === 'more') Object.assign(header.style, PALETTE_UI.sectionMore)
+  if (section.kind === 'more') {
+    Object.assign(header.style, PALETTE_UI.sectionMore)
+    PALETTE.moreHeader = header
+  }
   var selected = section.kind === 'more' && PALETTE.onMore
   var name = document.createElement('span')
   Object.assign(name.style, PALETTE_UI.sectionName)
+  name.setAttribute('data-role', 'section-name')
   name.textContent = section.kind === 'more' ? paletteText('groupMore') : section.label
-  header.appendChild(name)
+  if (section.kind === 'workspace') {
+    var title = document.createElement('span')
+    Object.assign(title.style, PALETTE_UI.sectionTitle)
+    title.appendChild(buildFolderIcon())
+    title.appendChild(name)
+    header.appendChild(title)
+    if (section.key) {
+      header.appendChild(buildWorkspaceTagButton(section))
+      var add = document.createElement('span')
+      Object.assign(add.style, PALETTE_UI.sectionAdd)
+      add.className = 'dshv-task-add'
+      add.textContent = '+ ' + paletteText('newSession')
+      add.setAttribute('role', 'button')
+      add.setAttribute('data-role', 'workspace-new-session')
+      add.setAttribute('data-workspace-id', section.key)
+      add.setAttribute('title', paletteText('workspaceNewSession'))
+      add.setAttribute('aria-label', paletteText('workspaceNewSession'))
+      add.addEventListener('mousedown', function (ev) {
+        ev.preventDefault()
+        ev.stopPropagation()
+        createSessionInPalette(section.key)
+      })
+      header.appendChild(add)
+      var confirming = PALETTE.deleteConfirm === section.key
+      if (confirming) {
+        var confirmDelete = document.createElement('span')
+        Object.assign(confirmDelete.style, PALETTE_UI.sectionDelete, PALETTE_UI.sectionDeleteConfirm)
+        confirmDelete.className = 'dshv-task-delete'
+        confirmDelete.textContent = paletteText('workspaceDeleteConfirm')
+        confirmDelete.setAttribute('role', 'button')
+        confirmDelete.setAttribute('data-role', 'workspace-delete-confirm')
+        confirmDelete.setAttribute('data-workspace-id', section.key)
+        confirmDelete.setAttribute('title', paletteText('workspaceDeleteAsk') + section.label + '?')
+        confirmDelete.setAttribute('aria-label', paletteText('workspaceDeleteConfirm'))
+        confirmDelete.addEventListener('mousedown', function (ev) {
+          ev.preventDefault()
+          ev.stopPropagation()
+          requestWorkspaceDelete(section.key, section.label)
+        })
+        header.appendChild(confirmDelete)
+        var cancelDelete = document.createElement('span')
+        Object.assign(cancelDelete.style, PALETTE_UI.sectionDelete)
+        cancelDelete.className = 'dshv-task-delete'
+        cancelDelete.textContent = paletteText('workspaceDeleteCancel')
+        cancelDelete.setAttribute('role', 'button')
+        cancelDelete.setAttribute('data-role', 'workspace-delete-cancel')
+        cancelDelete.setAttribute('data-workspace-id', section.key)
+        cancelDelete.setAttribute('title', paletteText('workspaceDeleteCancel'))
+        cancelDelete.setAttribute('aria-label', paletteText('workspaceDeleteCancel'))
+        cancelDelete.addEventListener('mousedown', function (ev) {
+          ev.preventDefault()
+          ev.stopPropagation()
+          PALETTE.deleteConfirm = null
+          renderPalette()
+        })
+        header.appendChild(cancelDelete)
+      } else {
+        var del = document.createElement('span')
+        Object.assign(del.style, PALETTE_UI.sectionDelete)
+        del.className = 'dshv-task-delete'
+        del.textContent = paletteText('workspaceDelete')
+        del.setAttribute('role', 'button')
+        del.setAttribute('data-role', 'workspace-delete')
+        del.setAttribute('data-workspace-id', section.key)
+        del.setAttribute('title', paletteText('workspaceDeleteHint'))
+        del.setAttribute('aria-label', paletteText('workspaceDeleteHint'))
+        del.addEventListener('mousedown', function (ev) {
+          ev.preventDefault()
+          ev.stopPropagation()
+          PALETTE.deleteConfirm = section.key
+          renderPalette()
+        })
+        header.appendChild(del)
+      }
+    }
+    var spacer = document.createElement('span')
+    Object.assign(spacer.style, PALETTE_UI.sectionSpacer)
+    header.appendChild(spacer)
+  } else {
+    header.appendChild(name)
+  }
+  if (section.info) {
+    var info = document.createElement('span')
+    Object.assign(info.style, PALETTE_UI.sectionInfo)
+    info.textContent = section.info
+    info.setAttribute('data-role', 'section-info')
+    header.appendChild(info)
+  }
   if (section.kind === 'more' && section.count > 0) {
     var count = document.createElement('span')
     Object.assign(count.style, PALETTE_UI.sectionCount)
+    count.setAttribute('data-role', 'section-count')
+    count.style.marginLeft = 'auto'
     count.textContent = String(section.count)
     header.appendChild(count)
   }
@@ -1730,6 +5963,92 @@ function buildSectionHeader(section) {
     if (openable) revealMore()
   })
   return header
+}
+
+/**
+ * The host sidebar's own closed-folder icon: the same 16px artwork, 1px
+ * stroke and non-scaling stroke as the workspace rows in the sidebar use.
+ * Without SVG support it degrades to a plain neutral mark.
+ * @returns {Element} the icon wrapper.
+ */
+function buildFolderIcon() {
+  var host = document.createElement('span')
+  Object.assign(host.style, PALETTE_UI.sectionFolder)
+  host.setAttribute('aria-hidden', 'true')
+  host.setAttribute('data-role', 'section-folder')
+  if (typeof document.createElementNS === 'function') {
+    var svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg')
+    svg.setAttribute('width', '16')
+    svg.setAttribute('height', '16')
+    svg.setAttribute('viewBox', '0 0 16 16')
+    svg.setAttribute('fill', 'none')
+    svg.setAttribute('stroke-width', '1')
+    svg.setAttribute('aria-hidden', 'true')
+    svg.setAttribute('focusable', 'false')
+    var outline = document.createElementNS('http://www.w3.org/2000/svg', 'path')
+    outline.setAttribute('vector-effect', 'non-scaling-stroke')
+    outline.setAttribute('d', 'M1.50439 3.11059C1.50439 2.55831 1.95211 2.1106 2.50439 2.1106H5.43389C5.67773 2.1106 5.91318 2.19969 6.09593 2.36113L7.71649 3.79265C7.89924 3.95409 8.1347 4.04319 8.3785 4.04319H13.4958C14.0481 4.04319 14.4958 4.4909 14.4958 5.04319V12.8894C14.4958 13.4417 14.0481 13.8894 13.4958 13.8894H2.50439C1.95211 13.8894 1.50439 13.4417 1.50439 12.8894V4.04319V3.11059Z')
+    outline.setAttribute('stroke', 'currentColor')
+    svg.appendChild(outline)
+    var fold = document.createElementNS('http://www.w3.org/2000/svg', 'path')
+    fold.setAttribute('vector-effect', 'non-scaling-stroke')
+    fold.setAttribute('d', 'M3.63501 7.66614H12.3647')
+    fold.setAttribute('stroke', 'currentColor')
+    svg.appendChild(fold)
+    host.appendChild(svg)
+  } else {
+    host.textContent = '\u25B8'
+  }
+  return host
+}
+
+/**
+ * The workspace heading's tag control: the workspace's chips when it has
+ * any, otherwise the word that opens the picker. Pressing it opens the same
+ * tags popup conversations use, aimed at the workspace.
+ * @param {object} section - one workspace block.
+ * @returns {Element} the tag control.
+ */
+function buildWorkspaceTagButton(section) {
+  var button = document.createElement('span')
+  Object.assign(button.style, PALETTE_UI.tagButton, PALETTE_UI.sectionTags)
+  button.setAttribute('role', 'button')
+  button.setAttribute('data-role', 'workspace-tags')
+  button.setAttribute('data-workspace-id', section.key)
+  button.setAttribute('title', paletteText('workspaceTagsButtonHint'))
+  button.setAttribute('aria-label', paletteText('workspaceTagsButtonHint'))
+  var assigned = workspaceTags(section.key)
+  if (!assigned.length) {
+    button.textContent = paletteText('tagsButton')
+    button.style.borderColor = 'transparent'
+    button.style.padding = '0'
+  } else {
+    for (var i = 0; i < assigned.length && i < 2; i++) {
+      var tag = assigned[i]
+      var chip = document.createElement('span')
+      Object.assign(chip.style, PALETTE_UI.tagChip, {
+        color: tag.color,
+        borderColor: tag.color + '55',
+        background: tag.color + '1c',
+      })
+      chip.textContent = tag.name
+      chip.setAttribute('data-role', 'workspace-tag')
+      chip.setAttribute('data-tag-id', tag.id)
+      button.appendChild(chip)
+    }
+    if (assigned.length > 2) {
+      var more = document.createElement('span')
+      Object.assign(more.style, PALETTE_UI.tagChip, { color: UI_INK.inkSoft, borderColor: UI_INK.line })
+      more.textContent = '+' + (assigned.length - 2)
+      button.appendChild(more)
+    }
+  }
+  button.addEventListener('mousedown', function (ev) {
+    ev.preventDefault()
+    ev.stopPropagation()
+    openTagsWindow('workspace', section.key, section.label)
+  })
+  return button
 }
 
 /**
@@ -1784,14 +6103,21 @@ function refreshPalette() {
   if (!PALETTE.open) return
   var current = selectedRow()
   var currentId = current ? current.id : null
-  PALETTE.pool = conversationPool()
-  var blocks = paletteBlocks(PALETTE.pool)
+  var refreshed = refreshVisibilityPools()
+  var blocks = refreshed.blocks
   PALETTE.mine = blocks.mine
   PALETTE.live = blocks.live
-  PALETTE.today = blocks.today
-  PALETTE.stale = blocks.stale
-  PALETTE.older = blocks.older
-  PALETTE.olderShown = Math.min(PALETTE.olderShown, PALETTE.older.length)
+  if (refreshed.grouped) {
+    PALETTE.today = []
+    PALETTE.stale = false
+    PALETTE.older = []
+    PALETTE.olderShown = 0
+  } else {
+    PALETTE.today = blocks.today
+    PALETTE.stale = blocks.stale
+    PALETTE.older = blocks.older
+    PALETTE.olderShown = Math.min(PALETTE.olderShown, PALETTE.older.length)
+  }
   rebuildRows()
   var index = 0
   for (var i = 0; i < PALETTE.rows.length; i++) {
@@ -1807,12 +6133,19 @@ function refreshPalette() {
   // on the last row, which is where the seat was.
   if (PALETTE.onMore && moreReachable()) {
     PALETTE.index = moreSeatAt()
-    renderPalette()
-    return
+  } else {
+    PALETTE.onMore = false
+    PALETTE.index = index
   }
-  PALETTE.onMore = false
-  PALETTE.index = index
-  renderPalette()
+  var hereNow = currentSession()
+  var hereId = hereNow ? hereNow.id : ''
+  if (PALETTE.config.open) renderConfig()
+  if (hereId !== PALETTE.here) {
+    renderPalette()
+  } else {
+    var signature = paletteSignature()
+    if (signature !== PALETTE.painted) renderPalette(signature)
+  }
 }
 
 /**
@@ -1843,6 +6176,7 @@ function selectedRow() {
  *   the seat is after every row.
  */
 function moreSeatAt() {
+  if (PALETTE.mode === 'workspace') return PALETTE.rows.length
   return PALETTE.rows.length - PALETTE.olderShown
 }
 
@@ -1878,7 +6212,7 @@ function moveSelection(delta) {
     if (plain < 0) plain += count
     if (plain === PALETTE.index) return
     PALETTE.index = plain
-    renderPalette()
+    paintSelection()
     return
   }
   // Walk space: positions 0..count, where `seatAt` is the seat and every
@@ -1891,12 +6225,56 @@ function moveSelection(delta) {
   if (next === at) return
   if (next === seatAt) {
     PALETTE.onMore = true
-    renderPalette()
+    paintSelection()
     return
   }
   PALETTE.onMore = false
   PALETTE.index = next < seatAt ? next : next - 1
-  renderPalette()
+  paintSelection()
+}
+
+/**
+ * Move the highlight to wherever the cursor now stands, in place.
+ *
+ * A step down the list changes one highlight, not the list: rebuilding every
+ * row and measuring every column for a keypress was the slowest thing this
+ * window did. Only the old and new marks are touched, and only the selected
+ * row is scrolled into view.
+ * @returns {void}
+ */
+function paintSelection() {
+  if (!PALETTE.list) return
+  if (PALETTE.activeOnMore) {
+    if (PALETTE.moreHeader) {
+      PALETTE.moreHeader.style.background = ''
+      PALETTE.moreHeader.style.borderRadius = ''
+      PALETTE.moreHeader.style.opacity = '0.62'
+      if (typeof PALETTE.moreHeader.removeAttribute === 'function') {
+        PALETTE.moreHeader.removeAttribute('aria-selected')
+      }
+    }
+  } else {
+    var before = PALETTE.nodes[PALETTE.activeIndex]
+    if (before) {
+      paintRowSelection(before, false)
+      before.setAttribute('aria-selected', 'false')
+    }
+  }
+  if (PALETTE.onMore) {
+    if (PALETTE.moreHeader) {
+      Object.assign(PALETTE.moreHeader.style, PALETTE_UI.sectionActive)
+      PALETTE.moreHeader.setAttribute('aria-selected', 'true')
+    }
+  } else {
+    var after = PALETTE.nodes[PALETTE.index]
+    if (after) {
+      paintRowSelection(after, true)
+      after.setAttribute('aria-selected', 'true')
+    }
+  }
+  PALETTE.activeIndex = PALETTE.index
+  PALETTE.activeOnMore = PALETTE.onMore
+  scrollSelectionIntoView()
 }
 
 /**
@@ -1935,14 +6313,25 @@ function openPalette() {
   // The window is modal, so whatever else was being typed into is no longer
   // the user's target: a switch out of it must not hand the box its focus.
   clearFocusRequest()
-  PALETTE.pool = conversationPool()
-  var blocks = paletteBlocks(PALETTE.pool)
+  PALETTE.view = 'today'
+  PALETTE.visibility = null
+  PALETTE.hiddenWorkspaces = readHiddenWorkspaces()
+  PALETTE.query = ''
+  var refreshed = refreshVisibilityPools()
+  var blocks = refreshed.blocks
   PALETTE.mine = blocks.mine
   PALETTE.live = blocks.live
-  PALETTE.today = blocks.today
-  PALETTE.stale = blocks.stale
-  PALETTE.older = blocks.older
-  PALETTE.olderShown = 0
+  if (refreshed.grouped) {
+    PALETTE.today = []
+    PALETTE.stale = false
+    PALETTE.older = []
+    PALETTE.olderShown = 0
+  } else {
+    PALETTE.today = blocks.today
+    PALETTE.stale = blocks.stale
+    PALETTE.older = blocks.older
+    PALETTE.olderShown = 0
+  }
   rebuildRows()
   // The window opens pointing at the first thing that is waiting on the
   // reader, when there is one. That is the queue behaviour the window is for:
@@ -1950,11 +6339,13 @@ function openPalette() {
   // lands on the next thing owed without the reader holding a position in
   // their head. With nothing owed it falls back to where they already are,
   // which is what the window did before.
-  PALETTE.index = firstOwedIndex(PALETTE.rows)
+  PALETTE.index = PALETTE.mode === 'workspace' ? hereIndex(PALETTE.rows) : firstOwedIndex(PALETTE.rows)
   PALETTE.onMore = false
   PALETTE.open = true
   PALETTE.renaming = null
   PALETTE.renameInput = null
+  PALETTE.deleteConfirm = null
+  PALETTE.workspaceBusy = false
   PALETTE.unsubscribes = []
 
   var host = document.createElement('div')
@@ -1973,18 +6364,129 @@ function openPalette() {
   placePanel(host, panel)
   var header = document.createElement('div')
   Object.assign(header.style, PALETTE_UI.header)
+  header.setAttribute('data-role', 'header')
+  var title = document.createElement('span')
+  Object.assign(title.style, PALETTE_UI.headerTitle)
+  title.textContent = paletteText('paletteTitle')
+  title.setAttribute('data-role', 'header-title')
   var label = document.createElement('span')
   // Filled by the first repaint: it is a sentence about what is waiting, and
   // that is not known until the blocks have been read.
-  label.textContent = paletteText('tasks')
+  Object.assign(label.style, PALETTE_UI.headerSummary)
+  label.setAttribute('data-role', 'header-summary')
   var count = document.createElement('span')
+  Object.assign(count.style, PALETTE_UI.headerCount)
+  count.setAttribute('data-role', 'count')
+  var spacer = document.createElement('span')
+  Object.assign(spacer.style, PALETTE_UI.headerSpacer)
+  var searchInput = document.createElement('input')
+  searchInput.type = 'text'
+  Object.assign(searchInput.style, PALETTE_UI.searchInput)
+  searchInput.setAttribute('placeholder', paletteText('searchPlaceholder'))
+  searchInput.setAttribute('aria-label', paletteText('search'))
+  searchInput.setAttribute('data-role', 'search')
+  searchInput.value = ''
+  searchInput.addEventListener('focus', function () {
+    searchInput.style.borderColor = UI_INK.accent
+  })
+  searchInput.addEventListener('blur', function () {
+    searchInput.style.borderColor = UI_INK.line
+  })
+  searchInput.addEventListener('input', function () {
+    PALETTE.query = String(searchInput.value || '')
+    refreshViewHoldingSelection()
+  })
+  searchInput.addEventListener('keydown', function (ev) {
+    ev.stopPropagation()
+    if (ev.key === 'Enter') {
+      ev.preventDefault()
+      // Leaving the search returns the keys to the window: d / e scroll the
+      // page again, and the filtered list stays where it is.
+      if (typeof searchInput.blur === 'function') searchInput.blur()
+    } else if (ev.key === 'Escape') {
+      ev.preventDefault()
+      if (String(searchInput.value || '')) {
+        clearPaletteQuery()
+      } else {
+        closePalette()
+      }
+    }
+  })
+  searchInput.addEventListener('mousedown', function (ev) {
+    ev.stopPropagation()
+  })
+  var restoreButton = document.createElement('span')
+  Object.assign(restoreButton.style, PALETTE_UI.headerTextButton)
+  restoreButton.className = 'dshv-task-header-btn'
+  restoreButton.setAttribute('role', 'button')
+  restoreButton.setAttribute('data-role', 'f-restore')
+  restoreButton.style.display = 'none'
+  restoreButton.addEventListener('mousedown', function (ev) {
+    ev.preventDefault()
+    ev.stopPropagation()
+    if (!PALETTE.open) return
+    if (PALETTE.view === 'restore') {
+      PALETTE.view = 'today'
+    } else {
+      var st = PALETTE.visibility || readVisibility()
+      if (!prevIds(st).length) return
+      PALETTE.view = 'restore'
+    }
+    refreshPalette()
+  })
+  var addWorkspaceButton = document.createElement('span')
+  Object.assign(addWorkspaceButton.style, PALETTE_UI.headerTextButton)
+  addWorkspaceButton.className = 'dshv-task-header-btn'
+  addWorkspaceButton.textContent = paletteText('workspaceAdd')
+  addWorkspaceButton.setAttribute('role', 'button')
+  addWorkspaceButton.setAttribute('data-role', 'workspace-add')
+  addWorkspaceButton.setAttribute('title', paletteText('workspaceAdd'))
+  addWorkspaceButton.setAttribute('aria-label', paletteText('workspaceAdd'))
+  addWorkspaceButton.addEventListener('mousedown', function (ev) {
+    ev.preventDefault()
+    ev.stopPropagation()
+    requestWorkspaceAdd()
+  })
+  var newButton = document.createElement('span')
+  Object.assign(newButton.style, PALETTE_UI.headerButton)
+  newButton.className = 'dshv-task-header-btn'
+  newButton.textContent = '+'
+  newButton.setAttribute('data-role', 'new-session')
+  newButton.setAttribute('title', paletteText('newSession'))
+  newButton.setAttribute('aria-label', paletteText('newSession'))
+  newButton.addEventListener('mousedown', function (ev) {
+    ev.preventDefault()
+    ev.stopPropagation()
+    createSessionInPalette()
+  })
+  var configButton = document.createElement('span')
+  Object.assign(configButton.style, PALETTE_UI.headerButton)
+  configButton.className = 'dshv-task-header-btn'
+  configButton.textContent = '⚙'
+  configButton.setAttribute('data-role', 'config-open')
+  configButton.setAttribute('title', paletteText('paletteConfig'))
+  configButton.setAttribute('aria-label', paletteText('paletteConfig'))
+  configButton.addEventListener('mousedown', function (ev) {
+    ev.preventDefault()
+    ev.stopPropagation()
+    openPaletteConfig()
+  })
+  header.appendChild(title)
   header.appendChild(label)
   header.appendChild(count)
+  header.appendChild(spacer)
+  header.appendChild(searchInput)
+  header.appendChild(restoreButton)
+  header.appendChild(addWorkspaceButton)
+  header.appendChild(newButton)
+  header.appendChild(configButton)
   var list = document.createElement('div')
   Object.assign(list.style, PALETTE_UI.list)
   list.setAttribute('role', 'listbox')
+  list.setAttribute('data-role', 'list')
   var footer = document.createElement('div')
   Object.assign(footer.style, PALETTE_UI.footer)
+  footer.setAttribute('data-role', 'footer')
   footer.textContent = paletteHint()
   panel.appendChild(header)
   panel.appendChild(list)
@@ -2005,6 +6507,9 @@ function openPalette() {
   PALETTE.label = label
   PALETTE.count = count
   PALETTE.footer = footer
+  PALETTE.searchInput = searchInput
+  PALETTE.restoreButton = restoreButton
+  PALETTE.config = { open: false, host: null, panel: null, list: null, status: null, query: '', dragKey: '', dropNode: null }
   renderPalette()
   // Once per open, never per repaint: the beat answers "what changed while
   // this window was closed", and a feed update arriving behind it must not
@@ -2035,7 +6540,9 @@ function openPalette() {
 /** Unmount the window and drop every feed subscription. */
 function closePalette() {
   if (!PALETTE.open && !PALETTE.host) return false
+  closePaletteConfig()
   PALETTE.open = false
+  closeTagsWindow()
   for (var i = 0; i < PALETTE.unsubscribes.length; i++) {
     try {
       PALETTE.unsubscribes[i]()
@@ -2055,19 +6562,31 @@ function closePalette() {
   PALETTE.label = null
   PALETTE.count = null
   PALETTE.footer = null
+  PALETTE.searchInput = null
+  PALETTE.config = { open: false, host: null, panel: null, list: null, status: null, query: '', dragKey: '', dropNode: null }
+  PALETTE.deleteConfirm = null
+  PALETTE.workspaceBusy = false
+  PALETTE.tags = closedTags()
+  PALETTE.query = ''
+  PALETTE.forking = Object.create(null)
+  PALETTE.visibility = null
+  PALETTE.view = 'today'
+  PALETTE.restoreButton = null
   PALETTE.renameInput = null
   PALETTE.renaming = null
   PALETTE.here = ''
-  PALETTE.hereOn = false
-  PALETTE.folders = Object.create(null)
   resetPaintScratch()
   PALETTE.pool = []
+  PALETTE.searchPool = []
   PALETTE.mine = []
   PALETTE.live = []
   PALETTE.today = []
   PALETTE.stale = false
   PALETTE.older = []
   PALETTE.olderShown = 0
+  PALETTE.mode = 'legacy'
+  PALETTE.groups = []
+  PALETTE.pinned = Object.create(null)
   PALETTE.sections = []
   PALETTE.nodes = []
   PALETTE.rows = []
@@ -2099,6 +6618,28 @@ function paletteKeyDown(ev, key) {
   // keys is settled before this point. The window itself stays where it is —
   // typing next to it is one of the things it is kept open for.
   if (isEditable(ev.target)) return false
+  // A pending workspace delete confirmation belongs to the one press: Escape
+  // takes it back, and any other key goes on to act on the window while the
+  // armed confirmation falls away.
+  if (PALETTE.deleteConfirm) {
+    if (key === 'escape') {
+      PALETTE.deleteConfirm = null
+      renderPalette()
+      return true
+    }
+    PALETTE.deleteConfirm = null
+    renderPalette()
+  }
+  if (PALETTE.tags.open) {
+    if (key === 'escape') closeTagsWindow()
+    return true
+  }
+  // The configuration window is modal over the list: it answers Escape and
+  // its own key, and keeps every other press away from the rows behind it.
+  if (PALETTE.config.open) {
+    if (key === 'escape' || key === settings.paletteConfigKey) closePaletteConfig()
+    return true
+  }
   if (key === 'enter' || key === String(settings.paletteEnterKey).toLowerCase()) {
     activateSelection()
     return true
@@ -2114,13 +6655,27 @@ function paletteKeyDown(ev, key) {
     archiveSelected()
     return true
   }
-  // The stage key marks the selected row, and nothing else: it is the one
-  // source of a stage that needs no agent cooperation, so a press here is
-  // the whole gesture — no typing, no dialog. Off the last stage it lands
-  // on idle, which is how a stage is taken back off a conversation.
+  if (key === settings.palettePinKey) {
+    togglePinSelected()
+    return true
+  }
+  if (key === settings.paletteSearchKey || key === ' ') {
+    focusPaletteSearch()
+    return true
+  }
+  if (key === settings.paletteNewKey) {
+    createSessionInPalette()
+    return true
+  }
+  if (key === settings.paletteConfigKey) {
+    openPaletteConfig()
+    return true
+  }
+  // The tag key opens the selected row's tag popup, where its tags are
+  // picked or a new one is written.
   if (key === settings.paletteStageKey) {
     var marked = selectedRow()
-    if (marked) cyclePhase(marked.id)
+    if (marked) openTagsWindow('session', marked.id, marked.displayTitle || paletteText('untitledSession'))
     return true
   }
   // The pin key puts the row the cursor stands on onto the board. One
@@ -2166,4 +6721,4 @@ function paletteKeyDown(ev, key) {
 // ---------------------------------------------------------------------
 
 
-export { PALETTE, PALETTE_UI, clockDelay, closePalette, cyclePhase, fitColumns, openPalette, paletteHeadline, paletteKeyDown, refreshPalette, renderPalette, selectedRow, setPaletteNotice, stopClock, tickClocks }
+export { PALETTE, PALETTE_UI, clockDelay, closeImplementWindow, closePalette, fitColumns, implementIsOpen, implementKeyDown, openImplementWindow, openPalette, paletteHeadline, paletteKeyDown, refreshPalette, renderPalette, selectedRow, setPaletteNotice, stopClock, tickClocks }

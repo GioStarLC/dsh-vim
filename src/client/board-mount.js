@@ -367,6 +367,7 @@ function mountBoardInto(root, mode) {
   BOARD.blocks = []
   BOARD.inbox = []
   BOARD.nodes = []
+  BOARD.panels = []
   BOARD.cardEditing = ''
   BOARD.cardEditor = null
   BOARD.ideaFocus = ''

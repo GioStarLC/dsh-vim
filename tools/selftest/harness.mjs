@@ -527,6 +527,20 @@ function flush() {
   return new Promise((resolve) => setTimeout(resolve, 0))
 }
 
+/**
+ * Let a debounced write land.
+ *
+ * The reasoning key answers at once and writes a beat later, so a check that
+ * wants the host to have been asked advances the clock past that beat and
+ * lets the promise settle.
+ * @returns {Promise<void>}
+ */
+async function settled() {
+  clock.advance(500)
+  await flush()
+  await flush()
+}
+
 /** A deliberate press anywhere. */
 function press(target) {
   fire('pointerdown', { type: 'pointerdown', target: target ?? body, button: 0 })
@@ -672,7 +686,17 @@ const fakeDocument = {
   createElement(tag) {
     return el({ tag: String(tag).toUpperCase() })
   },
-  querySelectorAll() {
+  querySelectorAll(selector) {
+    if (selector === '[data-row-key]') {
+      const rows = []
+      const stack = [...(sidebar.children || [])]
+      while (stack.length) {
+        const node = stack.pop()
+        if (node.getAttribute && node.getAttribute('data-row-key')) rows.push(node)
+        for (const child of node.children || []) stack.push(child)
+      }
+      return rows
+    }
     return [transcript, sidebar, composer, editor, modalEditor, button, body, root]
   },
   querySelector(selector) {
@@ -869,13 +893,14 @@ const feed = {
  */
 const registry = {
   archivedSessionIds: [],
+  pinnedSessionIds: [],
   items: [],
   listeners: [],
   getSnapshot() {
     return {
       items: this.items,
       archivedSessionIds: this.archivedSessionIds,
-      pinnedSessionIds: [],
+      pinnedSessionIds: this.pinnedSessionIds,
       state: 'idle',
     }
   },
@@ -891,15 +916,84 @@ const registry = {
    * @param {Array<string>} archivedSessionIds - the complete archive set.
    * @param {Array<object>} [items] - Workspace records, when they change too.
    */
-  publish(archivedSessionIds, items) {
+  publish(archivedSessionIds, items, pinnedSessionIds) {
     this.archivedSessionIds = archivedSessionIds
     if (items !== undefined) this.items = items
+    if (pinnedSessionIds !== undefined) this.pinnedSessionIds = pinnedSessionIds
     for (const listener of this.listeners.slice()) listener()
   },
   clear() {
     this.archivedSessionIds = []
+    this.pinnedSessionIds = []
     this.items = []
     this.listeners.length = 0
+  },
+}
+
+/** Stand-in for the host workspaces service's own workspace reorder. */
+const workspaceMoves = {
+  calls: [],
+  reset() {
+    this.calls.length = 0
+  },
+  insertBefore(workspaceId, beforeWorkspaceId) {
+    this.calls.push({ workspaceId, beforeWorkspaceId })
+    const items = registry.items.slice()
+    const from = items.findIndex((item) => item.workspaceId === workspaceId)
+    if (from < 0) return Promise.resolve()
+    const [moved] = items.splice(from, 1)
+    let to = beforeWorkspaceId === undefined || beforeWorkspaceId === null
+      ? items.length
+      : items.findIndex((item) => item.workspaceId === beforeWorkspaceId)
+    if (to < 0) to = items.length
+    items.splice(to, 0, moved)
+    registry.publish(registry.archivedSessionIds, items)
+    return Promise.resolve()
+  },
+}
+
+/** Stand-in for the host workspace create/delete and directory picker. */
+const workspaceOps = {
+  picks: 0,
+  folder: null,
+  creates: [],
+  deletes: [],
+  createError: null,
+  deleteError: null,
+  reset() {
+    this.picks = 0
+    this.folder = null
+    this.creates.length = 0
+    this.deletes.length = 0
+    this.createError = null
+    this.deleteError = null
+  },
+}
+
+const workspacesService = {
+  list: registry,
+  insertBefore: workspaceMoves.insertBefore.bind(workspaceMoves),
+  create(input) {
+    workspaceOps.creates.push(input)
+    if (workspaceOps.createError) return Promise.reject(workspaceOps.createError)
+    const path = String(input && input.path ? input.path : '')
+    const parts = path.replace(/[\\/]+$/, '').split(/[\\/]/)
+    const title = parts[parts.length - 1] || path
+    const item = {
+      workspaceId: 'w' + (registry.items.length + 1),
+      title: title,
+      path: path,
+      sessionIds: [],
+    }
+    registry.publish(registry.archivedSessionIds, registry.items.concat([item]), registry.pinnedSessionIds)
+    return Promise.resolve(item)
+  },
+  delete(workspaceId) {
+    workspaceOps.deletes.push(workspaceId)
+    if (workspaceOps.deleteError) return Promise.reject(workspaceOps.deleteError)
+    const items = registry.items.filter((item) => item.workspaceId !== workspaceId)
+    registry.publish(registry.archivedSessionIds, items, registry.pinnedSessionIds)
+    return Promise.resolve()
   },
 }
 
@@ -1051,6 +1145,8 @@ const MODEL = {
   results: [],
   /** Every selection submitted, in order. */
   calls: [],
+  /** The one directory per session, as the host caches one per binding. */
+  directories: new Map(),
   /** Whether submits stay in flight until the check settles them. */
   hold: false,
   held: null,
@@ -1065,13 +1161,20 @@ const MODEL = {
     },
     reasoningFor: () => MODEL.reasoning || undefined,
   },
-  directoryFor() {
-    return {
+  directoryFor(sessionId) {
+    // One object per session, cached the way the host caches one per binding:
+    // the plugin tells "the same conversation" apart by identity.
+    const key = String(sessionId)
+    const existing = MODEL.directories.get(key)
+    if (existing) return existing
+    const directory = {
       load: () => Promise.resolve(MODEL.snapshot()),
       store: { getSnapshot: () => MODEL.snapshot() },
       catalog: MODEL.catalog,
       select: (selection) => MODEL.submit(selection),
     }
+    MODEL.directories.set(key, directory)
+    return directory
   },
   /** The directory snapshot the real store publishes for one session. */
   snapshot() {
@@ -1133,6 +1236,7 @@ const MODEL = {
     MODEL.failures = []
     MODEL.results.length = 0
     MODEL.calls.length = 0
+    MODEL.directories.clear()
     MODEL.hold = false
     MODEL.held = null
   },}
@@ -1148,49 +1252,68 @@ const REASONING = {
 }
 
 /**
- * Stand-in for the shell's per-session projection store, reached the way the
- * plugin reaches it: retain a scope under a private source, read a projection
- * face, release. Records the sources it was asked for so a test can prove the
- * plugin never retains as the main view, and which references are still held.
+ * Stand-in for the host's passive projection read: the plugin asks
+ * `remote.session.projections({ sessionId }, signal)` for one conversation's
+ * values without activating it. A read stays pending until a value has been
+ * published, and the signal cancels it so a closed window leaves the host's
+ * work stopped.
  */
 const projections = {
   values: new Map(),
-  listeners: new Map(),
-  sources: [],
-  live: new Set(),
-  faceOf(key) {
-    return {
-      getSnapshot: () => this.values.get(key),
-      subscribe: (listener) => {
-        const set = this.listeners.get(key) || new Set()
-        set.add(listener)
-        this.listeners.set(key, set)
-        return () => set.delete(listener)
-      },
-    }
-  },
-  /** Publish a projection value and notify its face. */
+  /** Session ids the plugin asked about, and those whose read was cancelled. */
+  requested: [],
+  aborted: [],
+  /** Reads still waiting for their answer. */
+  pending: [],
+  /** Publish a projection value and answer the waiting reads. */
   put(key, value) {
     this.values.set(key, value)
-    for (const listener of [...(this.listeners.get(key) || [])]) listener()
+    this.settle()
   },
-  /** Retain a session scope; the plugin must release the returned reference. */
-  retainScope(id, source) {
-    this.sources.push(source)
-    this.live.add(id)
-    const owner = this
-    return {
-      binding: { session: { projections: this } },
-      release() {
-        owner.live.delete(id)
-      },
+  /** The host's `session.projections` RPC. */
+  read(id, signal) {
+    this.requested.push(id)
+    return new Promise((resolve) => {
+      const entry = { id, resolve, signal }
+      this.pending.push(entry)
+      if (signal) {
+        const cancel = () => {
+          this.aborted.push(id)
+          this.finish(entry, null)
+        }
+        if (signal.aborted) {
+          cancel()
+          return
+        }
+        signal.addEventListener('abort', cancel, { once: true })
+      }
+      this.settle()
+    })
+  },
+  /** Answer every waiting read once at least one value exists. */
+  settle() {
+    if (this.values.size === 0) return
+    const values = {}
+    for (const [key, value] of this.values) values[key] = value
+    for (const entry of [...this.pending]) {
+      if (entry.signal && entry.signal.aborted) continue
+      this.finish(entry, values)
     }
+  },
+  finish(entry, values) {
+    const at = this.pending.indexOf(entry)
+    if (at >= 0) this.pending.splice(at, 1)
+    if (values === null) {
+      entry.resolve({ ok: false, error: { code: 'gateway/cancelled', message: 'cancelled' } })
+      return
+    }
+    entry.resolve({ ok: true, value: { kind: 'sequenced', asOfSeq: 0, values } })
   },
   clear() {
     this.values.clear()
-    this.listeners.clear()
-    this.sources.length = 0
-    this.live.clear()
+    this.requested.length = 0
+    this.aborted.length = 0
+    this.pending.length = 0
   },
 }
 
@@ -1212,6 +1335,24 @@ const forks = {
   clear() {
     this.calls.length = 0
     this.results.length = 0
+  },
+}
+
+/**
+ * Stand-in for `remote.commands.execute`, the host command runner the context
+ * bar's Compact button calls with `/compact`.
+ */
+const commands = {
+  calls: [],
+  result: { ok: true, value: { kind: 'success', text: 'Compacted 4 history items (~12000 tokens).' } },
+  execute(sessionId, line, attachments) {
+    this.calls.push({ sessionId, line, attachments })
+    const next = this.result instanceof Error ? Promise.reject(this.result) : Promise.resolve(this.result)
+    return next
+  },
+  clear() {
+    this.calls.length = 0
+    this.result = { ok: true, value: { kind: 'success', text: 'Compacted 4 history items (~12000 tokens).' } }
   },
 }
 
@@ -1268,17 +1409,132 @@ const archives = {
   },
 }
 
+/** Stand-in for `uiWorkspace.pinSession` / `unpinSession`, host-owned. */
+const pins = {
+  calls: [],
+  reset() {
+    this.calls.length = 0
+  },
+  pinSession(sessionId) {
+    this.calls.push({ sessionId, pinned: true })
+    if (!registry.pinnedSessionIds.includes(sessionId)) {
+      registry.publish(registry.archivedSessionIds, undefined, [sessionId, ...registry.pinnedSessionIds])
+    }
+    return Promise.resolve()
+  },
+  unpinSession(sessionId) {
+    this.calls.push({ sessionId, pinned: false })
+    registry.publish(
+      registry.archivedSessionIds,
+      undefined,
+      registry.pinnedSessionIds.filter((id) => id !== sessionId)
+    )
+    return Promise.resolve()
+  },
+}
+
+/**
+ * Stand-in for `ctx.sidebarRight`: the open-tab inventory the recent-documents
+ * window watches, plus the one verb it uses to open a document back in the
+ * sidebar.
+ */
+const sidebarRight = {
+  tabs: [],
+  opened: [],
+  listeners: [],
+  fail: null,
+  mountedId: undefined,
+  mounted: {
+    getSnapshot() {
+      return sidebarRight.mountedId
+    },
+  },
+  source: {
+    getSnapshot() {
+      return sidebarRight.tabs.slice()
+    },
+    subscribe(fn) {
+      sidebarRight.listeners.push(fn)
+      return () => {
+        const at = sidebarRight.listeners.indexOf(fn)
+        if (at >= 0) sidebarRight.listeners.splice(at, 1)
+      }
+    },
+  },
+  openResource(address, options) {
+    if (sidebarRight.fail) throw sidebarRight.fail
+    sidebarRight.opened.push({ address, options })
+  },
+  publish(tabs) {
+    sidebarRight.tabs = Array.isArray(tabs) ? tabs.slice() : []
+    for (const fn of sidebarRight.listeners.slice()) fn()
+  },
+  reset() {
+    sidebarRight.tabs = []
+    sidebarRight.opened.length = 0
+    sidebarRight.fail = null
+    sidebarRight.mountedId = undefined
+    for (const fn of sidebarRight.listeners.slice()) fn()
+  },
+}
+
 /** A fake client context that records slot and locale contributions. */
 function makeCtx(options = {}) {
   const withServices = options.services !== false
   const withRegistry = options.registry !== false
+  const deferredSidebar = options.deferredSidebarRight === true
   const log = { injected: [], sections: [], locales: [], cleanups: [], slots: {} }
   const ctx = {
     log,
+    sidebarReady: !deferredSidebar,
+    pendingInjects: [],
     effect(fn) {
       const disposer = fn()
       if (typeof disposer === 'function') log.cleanups.push(disposer)
       return () => {}
+    },
+    inject(names, callback) {
+      const deps = Array.isArray(names) ? names : [names]
+      const scopeFor = () => {
+        const child = Object.create(ctx)
+        for (const name of deps) child[name] = ctx.get(name)
+        const disposers = []
+        child.effect = (fn) => {
+          const disposer = fn()
+          if (typeof disposer === 'function') disposers.push(disposer)
+          return () => {}
+        }
+        callback(child)
+        return () => {
+          for (const dispose of disposers.splice(0).reverse()) {
+            if (typeof dispose === 'function') dispose()
+          }
+        }
+      }
+      if (deps.every((name) => ctx.get(name) !== undefined)) {
+        const release = scopeFor()
+        return { dispose() { release() } }
+      }
+      const pending = { run: null, release: null }
+      pending.run = () => {
+        pending.release = scopeFor()
+      }
+      ctx.pendingInjects.push(pending)
+      return {
+        dispose() {
+          const at = ctx.pendingInjects.indexOf(pending)
+          if (at >= 0) ctx.pendingInjects.splice(at, 1)
+          if (pending.release) {
+            const release = pending.release
+            pending.release = null
+            release()
+          }
+        },
+      }
+    },
+    provideSidebarRight() {
+      ctx.sidebarReady = true
+      for (const pending of ctx.pendingInjects.splice(0)) pending.run()
     },
     get(name) {
       if (name === 'slots') return ctx.slots
@@ -1288,13 +1544,39 @@ function makeCtx(options = {}) {
           ? { list: feed }
           : {
               list: feed,
-              retainScope: projections.retainScope.bind(projections),
               create: newSessions.create.bind(newSessions),
               using: renames.using,
               fork: forks.fork.bind(forks),
             }
       }
-      if (withServices && withRegistry && name === 'workspaces') return { list: registry }
+      if (withServices && options.projections !== false && name === 'remote.session') {
+        return {
+          projections(request, signal) {
+            return projections.read(request.sessionId, signal)
+          },
+        }
+      }
+      if (withServices && name === 'remote.commands') return commands
+      if (withServices && options.sidebarRight !== false && name === 'sidebarRight' && ctx.sidebarReady) {
+        return {
+          openTabs: sidebarRight.source,
+          openResource: sidebarRight.openResource.bind(sidebarRight),
+          mounted: sidebarRight.mounted,
+        }
+      }
+      if (withServices && name === 'remote') {
+        return {
+          commands,
+          session: {
+            projections(request, signal) {
+              return options.projections === false
+                ? Promise.resolve({ ok: false, error: { code: 'unavailable', message: 'unavailable' } })
+                : projections.read(request.sessionId, signal)
+            },
+          },
+        }
+      }
+      if (withServices && withRegistry && name === 'workspaces') return workspacesService
       if (withServices && options.model !== false && name === 'modelDirectories') {
         return options.model === null ? undefined : { directoryFor: MODEL.directoryFor, catalog: MODEL.catalog }
       }
@@ -1306,7 +1588,13 @@ function makeCtx(options = {}) {
           openSession(id) {
             opened.push(id)
           },
+          pickDirectory() {
+            workspaceOps.picks++
+            return Promise.resolve(workspaceOps.folder)
+          },
           archiveSession: archives.archiveSession.bind(archives),
+          pinSession: pins.pinSession.bind(pins),
+          unpinSession: pins.unpinSession.bind(pins),
         }
       }
       return undefined
@@ -1380,7 +1668,11 @@ let currentDisposer = null
 let recoveries = 0
 let client = await loadBundle()
 assert.equal(typeof client.apply, 'function', 'client bundle must export apply()')
-assert.deepEqual(client.inject, ['slots', 'locale'], 'the client plugin must inject slots and locale')
+assert.deepEqual(
+  client.inject,
+  ['slots', 'locale', 'uiSession.sessionStatus'],
+  'the client plugin must inject slots, locale, and the session status sub-service',
+)
 
 let ctx = makeCtx()
 client.apply(ctx)
@@ -1480,7 +1772,10 @@ const SHIPPED = {
   modelLevelKey: 'Tab',
   boardKey: 'j',
   noteKey: 'n',
-  pinKey: 'i',
+  recentKey: 'u',
+  pinKey: 'b',
+  requireKey: 'r',
+  implementKey: 'i',
   paletteKey: 'f',
   paletteRenameKey: 'r',
   paletteUpKey: 'e',
@@ -1488,9 +1783,13 @@ const SHIPPED = {
   paletteEnterKey: 'o',
   paletteStageKey: 's',
   paletteArchiveKey: 'g',
+  palettePinKey: 'p',
+  paletteSearchKey: '/',
+  paletteNewKey: 'n',
+  paletteConfigKey: 'c',
   paletteFont: 13,
   palettePlace: 'top',
-  paletteWidth: 900,
+  paletteWidth: 680,
   paletteHeight: 82,
   paletteRow: 7,
   step: 140,
@@ -1502,8 +1801,11 @@ const SHIPPED = {
   sendBlurs: true,
   sendMode: 'host',
   snapshotKeepDays: 3650,
+  contextPromptEnabled: true,
+  contextPromptTokens: 100000,
   autoRename: true,
   favorites: [],
+  newSessionModel: null,
 }
 
 /**
@@ -1560,8 +1862,12 @@ async function reset() {
   feed.clear()
   registry.clear()
   archives.reset()
+  pins.reset()
+  workspaceMoves.reset()
+  workspaceOps.reset()
   statusFeed.clear()
   projections.clear()
+  commands.clear()
   renames.clear()
   newSessions.clear()
   forks.clear()
@@ -1574,6 +1880,12 @@ async function reset() {
   // check that writes one must not hand the next one a line it did not write:
   // "nothing is filed" is an assertion that needs an empty store to mean it.
   for (const key of [...stored.keys()]) if (key.includes('/notes/')) stored.delete(key)
+  for (const key of [...stored.keys()]) if (key.includes('/order/')) stored.delete(key)
+  for (const key of [...stored.keys()]) if (key.includes('/filter/')) stored.delete(key)
+  for (const key of [...stored.keys()]) if (key.includes('/f-visibility/')) stored.delete(key)
+  for (const key of [...stored.keys()]) if (key.includes('/requirements/')) stored.delete(key)
+  for (const key of [...stored.keys()]) if (key.includes('/tags/')) stored.delete(key)
+  for (const key of [...stored.keys()]) if (key.includes('/recent-docs/')) stored.delete(key)
   // The day boundary keeps its own keys, and its pages in a database: a check
   // that files a day must not hand the next one a page it did not write.
   for (const key of [...stored.keys()]) if (key.includes('/history/')) stored.delete(key)
@@ -1581,6 +1893,7 @@ async function reset() {
     for (const entry of db.stores.values()) entry.records.clear()
   }
   fakeStorage.fail = false
+  sidebarRight.reset()
   opened.length = 0
   transcript.scrollTop = 0
   sidebar.scrollTop = 0
@@ -1708,4 +2021,4 @@ function setMenuOnScreen(v) {
 }
 
 
-export { ROOT, BUNDLE, now, seq, timers, frames, FRAME_MS, clock, matches, matchesSimple, el, arrivedRows, transcript, sidebar, composer, button, body, root, editor, modal, modalEditor, blurCount, editorBlurs, synthKeys, replayKeydown, listeners, captureOf, record, unrecord, fire, shellFocus, domFocus, fireOn, clickThrough, flush, press, stored, fakeStorage, fakeDatabases, fakeRequest, fakeStoreApi, fakeIndexedDB, mediaReduce, fakeWindow, menu, menuOnScreen, fakeDocument, paneAt, cardNode, aimAt, resetHitTest, ReactStub, settingsElements, keyBindings, choiceButtons, PLACE_LABELS, fakeRequire, feed, registry, newSessions, renames, statusFeed, currentBinding, MODEL, REASONING, projections, forks, opened, archives, makeCtx, captured, loadBundle, client, ctx, cleanup, keydown, keyup, wheel, movePointer, blurWindow, refocusWindow, tap, SHIPPED, expectedLabel, checks, peak, reset, finish, check, checkAsync, runChecks, step, bumpChecks, setNow, setMediaReduce, setMenuOnScreen }
+export { settled, ROOT, BUNDLE, now, seq, timers, frames, FRAME_MS, clock, matches, matchesSimple, el, arrivedRows, transcript, sidebar, composer, button, body, root, editor, modal, modalEditor, blurCount, editorBlurs, synthKeys, replayKeydown, listeners, captureOf, record, unrecord, fire, shellFocus, domFocus, fireOn, clickThrough, flush, press, stored, fakeStorage, fakeDatabases, fakeRequest, fakeStoreApi, fakeIndexedDB, mediaReduce, fakeWindow, menu, menuOnScreen, fakeDocument, paneAt, cardNode, aimAt, resetHitTest, ReactStub, settingsElements, keyBindings, choiceButtons, PLACE_LABELS, fakeRequire, feed, registry, newSessions, renames, statusFeed, currentBinding, MODEL, REASONING, projections, commands, forks, opened, archives, pins, sidebarRight, workspaceMoves, workspaceOps, makeCtx, captured, loadBundle, client, ctx, cleanup, keydown, keyup, wheel, movePointer, blurWindow, refocusWindow, tap, SHIPPED, expectedLabel, checks, peak, reset, finish, check, checkAsync, runChecks, step, bumpChecks, setNow, setMediaReduce, setMenuOnScreen }

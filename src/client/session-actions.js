@@ -98,5 +98,81 @@ function archiveSession(id, done) {
   }
 }
 
+/**
+ * Pin or unpin one conversation through the host's workspace action.
+ *
+ * The same record the sidebar uses, so a pin made here also holds in the
+ * sidebar and a pin made there is what this window reads back.
+ * @param {string} id - session id.
+ * @param {boolean} pinned - true to pin, false to unpin.
+ * @param {function(string|null):void} done - the reason on failure, else null.
+ * @returns {void}
+ */
+function setSessionPinned(id, pinned, done) {
+  var services = taskServices()
+  var nav = services && services.nav
+  var method = pinned ? 'pinSession' : 'unpinSession'
+  if (!nav || typeof nav[method] !== 'function') {
+    done(paletteText('palettePinUnavailable'))
+    return
+  }
+  var settled = false
+  function finish(reason) {
+    if (settled) return
+    settled = true
+    done(reason)
+  }
+  try {
+    Promise.resolve(nav[method](id)).then(
+      function () {
+        finish(null)
+      },
+      function (error) {
+        finish(failureText(error))
+      }
+    )
+  } catch (error) {
+    finish(failureText(error))
+  }
+}
 
-export { renameSession, archiveSession }
+/**
+ * Move one workspace in the host's own workspace order.
+ *
+ * The host owns this order — the sidebar reads the same list — so moving a
+ * block here is not a private arrangement: it is the sidebar's order being
+ * changed through the host's `insertBefore`.
+ * @param {string} id - workspace id to move.
+ * @param {string|undefined} beforeId - workspace to place it before; undefined moves it to the end.
+ * @param {function(string|null):void} done - the reason on failure, else null.
+ * @returns {void}
+ */
+function moveWorkspace(id, beforeId, done) {
+  var services = taskServices()
+  var api = services && services.workspaceService
+  if (!api || typeof api.insertBefore !== 'function') {
+    done(paletteText('workspaceMoveUnavailable'))
+    return
+  }
+  var settled = false
+  function finish(reason) {
+    if (settled) return
+    settled = true
+    done(reason)
+  }
+  try {
+    Promise.resolve(api.insertBefore(id, beforeId)).then(
+      function () {
+        finish(null)
+      },
+      function (error) {
+        finish(failureText(error))
+      }
+    )
+  } catch (error) {
+    finish(failureText(error))
+  }
+}
+
+
+export { renameSession, archiveSession, setSessionPinned, moveWorkspace }

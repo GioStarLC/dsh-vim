@@ -6,11 +6,12 @@
  */
 import { failureText, refusal } from './errors.js'
 import { applyPatch, keyLabel, settings } from './preferences.js'
-import { isCurrentEntry, levelIndex, levelName, modelDirectoryOfCurrent, modelEntries, modelIndex, readModelList, readNewSessionModelList, rowMarkedLevel, rowSubmitLevel, switchModel } from './models.js'
+import { isCurrentEntry, levelIndex, levelName, modelDirectoryOfCurrent, modelEntries, modelIndex, readModelList, readNewSessionModelList, rememberModelSelection, rowMarkedLevel, rowSubmitLevel, switchModel } from './models.js'
 import { stopAnim, stopHold, state } from './scroll.js'
 import { paletteText } from './strings.js'
 import { showToast } from './toast.js'
 import { clearFocusRequest } from './focus.js'
+import { OVERLAY, UI_INK } from './theme.js'
 
 /**
  * Where a new-conversation sheet's model choice goes. The board owns the sheet;
@@ -187,24 +188,8 @@ function openModelPick() {
 
 /** Margins, colors and sizing for the picker; a smaller sibling of PALETTE_UI. */
 var MODELPICK_UI = {
-  backdrop: {
-    position: 'fixed',
-    left: '0',
-    top: '0',
-    right: '0',
-    bottom: '0',
-    display: 'flex',
-    alignItems: 'center',
-    justifyContent: 'center',
-    zIndex: '2147483001',
-    // Like the task window: a surface to look through, never a wall. The
-    // card is the only part that takes a click, and a press out here
-    // cancels the picker the same way Escape does.
-    pointerEvents: 'none',
-  },
-  panel: {
-    display: 'flex',
-    flexDirection: 'column',
+  backdrop: OVERLAY.backdrop,
+  panel: Object.assign({}, OVERLAY.panel, {
     // One width for every list, not one per list. A card sized to its
     // content resizes itself when the selection moves onto a model with a
     // different number of levels, and a window that changes width under the
@@ -214,24 +199,14 @@ var MODELPICK_UI = {
     // cheaper than the card breathing.
     width: 'min(680px, 92vw)',
     maxHeight: '60vh',
-    background: 'rgba(26, 26, 30, 0.98)',
-    color: '#f2f2f4',
-    border: '1px solid rgba(255, 255, 255, 0.14)',
-    borderRadius: '10px',
-    boxShadow: '0 18px 48px rgba(0, 0, 0, 0.45)',
-    overflow: 'hidden',
-    pointerEvents: 'auto',
-  },
-  header: {
-    display: 'flex',
-    alignItems: 'center',
+  }),
+  header: Object.assign({}, OVERLAY.header, {
     justifyContent: 'space-between',
-    padding: '9px 13px',
+    padding: '10px 14px',
     fontSize: '0.86em',
     letterSpacing: '0.04em',
-    opacity: '0.62',
-    borderBottom: '1px solid rgba(255, 255, 255, 0.10)',
-  },
+    color: UI_INK.inkSoft,
+  }),
   list: {
     flex: '1 1 auto',
     overflowY: 'auto',
@@ -240,7 +215,7 @@ var MODELPICK_UI = {
   // Three cells in a fixed order: the model name, the levels and the
   // provider. The `current` tag lives inside the name cell, so no row is
   // holding an empty column open to keep the names lined up.
-  row: {
+  row: Object.assign({}, OVERLAY.row, {
     display: 'grid',
     // `minmax(0, 1fr)` on the levels track, not a bare `1fr`: a bare `1fr`
     // carries an automatic minimum of its content's min-content width, and a
@@ -252,12 +227,10 @@ var MODELPICK_UI = {
     alignItems: 'center',
     gap: '10px',
     padding: '5px 10px',
-    borderRadius: '6px',
+    borderRadius: '8px',
     cursor: 'pointer',
-  },
-  rowActive: {
-    background: 'rgba(255, 255, 255, 0.14)',
-  },
+  }),
+  rowActive: OVERLAY.rowActive,
   name: {
     display: 'flex',
     alignItems: 'center',
@@ -293,8 +266,8 @@ var MODELPICK_UI = {
     padding: '1px 7px',
     borderRadius: '5px',
     whiteSpace: 'nowrap',
-    background: 'rgba(255, 255, 255, 0.06)',
-    color: 'rgba(242, 242, 244, 0.62)',
+    background: UI_INK.well,
+    color: UI_INK.inkSoft,
     cursor: 'pointer',
   },
   // The one level this row would submit. Deliberately the same violet family
@@ -302,7 +275,7 @@ var MODELPICK_UI = {
   // the model in effect is the one place the two coincide.
   levelOn: {
     background: 'rgba(196, 181, 253, 0.22)',
-    color: '#c4b5fd',
+    color: UI_INK.accent,
   },
   // The landing level of a row that is not the selected one: the same
   // violet, without the chip of a button around it. It is a statement, not
@@ -312,7 +285,7 @@ var MODELPICK_UI = {
     fontSize: '0.76em',
     padding: '0 2px',
     whiteSpace: 'nowrap',
-    color: '#c4b5fd',
+    color: UI_INK.accent,
     opacity: '0.72',
   },
   levelNone: {
@@ -338,14 +311,9 @@ var MODELPICK_UI = {
     borderRadius: '5px',
     whiteSpace: 'nowrap',
     background: 'rgba(196, 181, 253, 0.18)',
-    color: '#c4b5fd',
+    color: UI_INK.accent,
   },
-  footer: {
-    padding: '8px 13px',
-    fontSize: '0.82em',
-    opacity: '0.62',
-    borderTop: '1px solid rgba(255, 255, 255, 0.10)',
-  },
+  footer: OVERLAY.footer,
   empty: {
     padding: '14px',
     textAlign: 'center',
@@ -833,10 +801,13 @@ function confirmModelPick() {
   var entry = MODELPICK.entries[MODELPICK.index]
   if (!entry) return
   var level = confirmLevel()
+  var selection = { provider: entry.provider, model: entry.model }
+  if (level !== undefined) selection.reasoningEffort = level
   if (MODELPICK.forNewSession) {
     // There is no conversation to submit to yet: the choice is kept for the
     // one the sheet is about to make, and lands on it when it exists. What the
     // sheet does with it belongs to the board, so it is handed over.
+    rememberModelSelection(selection)
     if (sheetPick) {
       sheetPick({
         provider: entry.provider,
@@ -861,6 +832,7 @@ function confirmModelPick() {
   var directory = resolved.directory
   switchModel(directory, entry, level)
     .then(function () {
+      rememberModelSelection(selection)
       closeModelPick()
       showToast(modelToast(entry, level))
     })

@@ -221,20 +221,17 @@ check('the task window does not give way to the board', () => {
   tap('Escape')
 })
 
-check('a card no longer wears, or asks for, a turn count', () => {
+check('a card reads the words without retaining a session scope', () => {
   seed([{ id: 'counted', displayTitle: 'a counted one', updatedAt: todayAt(2) }])
   projections.put('sessionStats', { turns: 12 })
   tap('j')
   const card = cardsIn(boardBlock(expectedLabel('boardInbox')))[0]
   assert.equal(boardSeat(card, 'turns'), null, 'the count is gone from the card')
-  // The card does read one thing out of the session - what it was last told -
-  // and the count rides along in that same retained scope rather than costing a
-  // second one. What the badge's removal bought is the second ask, not the
-  // first: one source, the plugin's own, and only while the answer is owed.
-  assert.deepEqual(projections.sources, ['dsh-vim'], 'one scope, under the plugin\'s own source, for the words')
+  // The card reads what it was last told through the host's passive
+  // projection read: no session scope is retained, so nothing has to be released.
+  assert.ok(projections.requested.includes('counted'), 'the words are read through the host projection read')
   assert.equal(String(boardSeat(card, 'cardTitle').textContent), 'a counted one', 'the card keeps what it says')
   tap('Escape')
-  assert.deepEqual([...projections.live], [], 'nothing is left held open')
 })
 
 check('a conversation taken off the board comes back once it is used again', () => {
@@ -989,6 +986,11 @@ checkAsync('the new-conversation sheet can choose the model the conversation sta
   await flush()
   assert.equal(modelPickPanel(), null, 'confirming takes the window down')
   assert.deepEqual(MODEL.calls, [], 'and still submits nothing: there is no conversation yet')
+  assert.deepEqual(
+    fakeWindow.__dshVim.settings().newSessionModel,
+    { provider: 'deepseek', model: 'deepseek-reasoner' },
+    'the choice made in the window is remembered as the new-conversation default'
+  )
   const named = boardSeat(boardSeat(boardPanel(), 'newSessionSheet'), 'newSessionModelName')
   assert.equal(named.textContent, 'DeepSeek Reasoner', 'the row now names the model that was chosen')
   const openSheet = boardSeat(boardPanel(), 'newSessionSheet')
@@ -1542,13 +1544,15 @@ check('a card is two columns: the work on the left, six marks on the right', () 
   tap('Escape')
 })
 
-check('a card says what its conversation was last told, under the name', () => {
+checkAsync('a card says what its conversation was last told, under the name', async () => {
   seed([{ id: 'said-card', displayTitle: 'a task', updatedAt: todayAt(1) }])
   projections.put('turnOutline', [
     { turn: 0, seq: 1, prompt: '先看看登录', response: '' },
     { turn: 1, seq: 2, prompt: '把重试改成指数退避', response: '' },
   ])
   tap('j')
+  await flush()
+  clock.advance(1)
   const said = boardSeat(cardsIn(boardBlock(expectedLabel('boardInbox')))[0], 'cardSaid')
   assert.ok(said, 'the card keeps a line for the words')
   assert.equal(String(said.textContent), '把重试改成指数退避', 'the newest thing said, not the first')
@@ -1779,7 +1783,7 @@ check('the dot on a goal opens the wheel, and the colour picked is the one kept'
 check('the pin key puts the conversation on screen onto the board', () => {
   seedCurrent('here')
   assert.equal(fakeWindow.__dshVim.board().open, false, 'nothing is open yet')
-  assert.equal(tap('i'), true, 'the pin key belongs to the page')
+  assert.equal(tap('b'), true, 'the pin key belongs to the page')
   assert.equal(toastText(), expectedLabel('pinDone'), 'and the press says what it did')
   // The day turns over: without the mark the board would have let it go.
   seed([{ id: 'here', displayTitle: 'where I am', updatedAt: todayAt(0) - 2 }])
@@ -1790,7 +1794,7 @@ check('the pin key puts the conversation on screen onto the board', () => {
 
 check('the pin key says what is missing when nothing is on screen', () => {
   seed([{ id: 'a', displayTitle: 'a', updatedAt: todayAt(2) }])
-  tap('i')
+  tap('b')
   assert.equal(toastText(), expectedLabel('pinNoSession'), 'a key with nothing to act on says so')
 })
 
@@ -1802,7 +1806,7 @@ check('inside the task window the pin key acts on the selected row', () => {
   tap('f')
   assert.equal(fakeWindow.__dshVim.palette().open, true)
   assert.equal(fakeWindow.__dshVim.palette().index, 0, 'the window opens on the newest row')
-  assert.equal(tap('i'), true, "the pin key is the window's while the window is up")
+  assert.equal(tap('b'), true, "the pin key is the window's while the window is up")
   assert.equal(toastText(), expectedLabel('pinDone'))
   tap('Escape')
   // Only the row the cursor stood on was kept.
@@ -1904,7 +1908,7 @@ check('the goal highlight follows a native drag and leaves with it', () => {
   tap('Escape')
 })
 
-check('a right press on the conversation is the way back to the board', () => {
+check('a right press on the conversation opens the task window', () => {
   seed([{ id: 'a', displayTitle: 'a task', updatedAt: todayAt(2) }])
   // The sidebar keeps its own right presses — the shell answers those with
   // its row menus — so the press is read from the conversation's marked body
@@ -1913,12 +1917,13 @@ check('a right press on the conversation is the way back to the board', () => {
     type: 'contextmenu', target: sidebar, clientX: 120, clientY: 300,
     defaultPrevented: false, preventDefault() {},
   })
-  assert.equal(fakeWindow.__dshVim.board().open, false, 'a right press on the sidebar is not ours to take')
+  assert.equal(fakeWindow.__dshVim.palette().open, false, 'a right press on the sidebar is not ours to take')
   fire('contextmenu', {
     type: 'contextmenu', target: transcript, clientX: 600, clientY: 300,
     defaultPrevented: false, preventDefault() {},
   })
-  assert.equal(fakeWindow.__dshVim.board().open, true, 'one on the conversation page goes back to the board')
+  assert.equal(fakeWindow.__dshVim.palette().open, true, 'one on the conversation page opens the task window')
+  assert.equal(fakeWindow.__dshVim.board().open, false, 'and not the board')
   tap('Escape')
 })
 
@@ -1949,13 +1954,13 @@ check('the three right presses that keep their meaning', () => {
     defaultPrevented: false, preventDefault() {},
   })
   fakeDocument.getSelection = undefined
-  assert.equal(fakeWindow.__dshVim.board().open, false, 'none of the three opens the board')
+  assert.equal(fakeWindow.__dshVim.palette().open, false, 'none of the three opens the task window')
   // And the press nothing else claims still is the way back.
   fire('contextmenu', {
     type: 'contextmenu', target: transcript, clientX: 600, clientY: 300,
     defaultPrevented: false, preventDefault() {},
   })
-  assert.equal(fakeWindow.__dshVim.board().open, true, 'the bare conversation answers it')
+  assert.equal(fakeWindow.__dshVim.palette().open, true, 'the bare conversation answers it')
   tap('Escape')
 })
 

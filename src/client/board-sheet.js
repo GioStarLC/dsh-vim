@@ -9,7 +9,7 @@ import { BOARD_INK, BOARD_UI } from './board-css.js'
 import { boardBlockByKey, noteParts, workspaceForGoal } from './board-canvas.js'
 import { boardOpenSession, boardPasteDraft, boardRepaint } from './board-hooks.js'
 import { failureText, refusal } from './errors.js'
-import { levelName, modelDirectories, switchModel } from './models.js'
+import { applyNewSessionDefault, levelName, modelDirectories, switchModel } from './models.js'
 import { MODELPICK, closeModelPick, openNewSessionModelPick } from './model-picker.js'
 import { renameSession } from './session-actions.js'
 import { taskServices } from './sessions.js'
@@ -462,7 +462,7 @@ function startNewSessionForGoal(goalKey, title, text, cardId) {
     paintNewSessionBusy()
     // The model goes on before the words do: once the draft is sent it is
     // the model on the conversation that answers it.
-    return applyNewSessionModel(sessionId, picked)
+    return picked ? applyNewSessionModel(sessionId, picked) : applyNewSessionDefault(sessionId)
   }).then(function () {
     if (cardId) BOARD_STORE.finishCard(cardId, sessionId)
     if (name) {

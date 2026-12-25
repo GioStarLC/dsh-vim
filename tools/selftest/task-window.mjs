@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
-import { now, clock, el, transcript, sidebar, composer, button, body, root, editor, modalEditor, blurCount, editorBlurs, listeners, fire, shellFocus, fireOn, flush, press, stored, fakeStorage, fakeWindow, menu, fakeDocument, cardNode, ReactStub, settingsElements, feed, registry, renames, statusFeed, opened, archives, keydown, movePointer, blurWindow, refocusWindow, tap, expectedLabel, checks, check, checkAsync, setMenuOnScreen } from './harness.mjs'
-import { seed, ago, headerCount, listNodes, rowNodes, sectionHeaders, sectionNames, moreHeadingNode, clickMore, hereChip, stateChip, STAGE_KEYS, stageBox, stageWord, markedStage, folderPrefix, nameText, rightTracks, renameBox, typeIn, pressIn, footerText, renderedRowIds, renderedStatuses, liveChip } from './helpers.mjs'
+import { MODEL, now, clock, el, transcript, sidebar, composer, button, body, root, editor, modalEditor, blurCount, editorBlurs, listeners, fire, shellFocus, fireOn, flush, press, stored, fakeStorage, fakeWindow, menu, fakeDocument, cardNode, ReactStub, settingsElements, feed, registry, newSessions, renames, statusFeed, opened, archives, pins, workspaceMoves, workspaceOps, forks, keydown, movePointer, blurWindow, refocusWindow, tap, expectedLabel, checks, check, checkAsync, setMenuOnScreen, setNow } from './harness.mjs'
+import { CATALOG, useFavorites, seed, ago, todayAt, headerCount, listContainer, listNodes, rowNodes, sectionHeaders, sectionNames, moreHeadingNode, clickMore, hereChip, stateChip, tagButton, rowTagNames, folderPrefix, nameText, rightTracks, renameBox, typeIn, pressIn, footerText, renderedRowIds, renderedStatuses, metaText, elapsedCell, handoffQueues, recordTyping } from './helpers.mjs'
 
 check('f opens the task window on the most recent conversations', () => {
   seed([
@@ -15,119 +15,200 @@ check('f opens the task window on the most recent conversations', () => {
   assert.deepEqual(state.rows.map((r) => r.id), ['b', 'c', 'a'], 'rows must be newest first')
 })
 
-check('every row lays out the whole vocabulary, marked or not', () => {
+check('the task window paints with the host theme tokens', () => {
+  seed([{ id: 'a', displayTitle: 'one', updatedAt: 3000, retainedBy: { mainView: 1 } }])
+  tap('f')
+  const panel = taskWindowHost().children[0]
+  assert.ok(String(panel.style.background).includes('--dsw-alias-bg-base'), 'the panel takes the host surface colour')
+  assert.ok(String(panel.style.color).includes('--dsw-alias-label-primary'), 'and the host ink')
+  const search = findRoles(taskWindowHost(), 'search')[0]
+  assert.ok(String(search.style.background).includes('--dsw-alias-interactive-bg-hover'), 'fields take the host fill')
+  assert.ok(String(search.style.border).includes('--dsw-alias-border-l2'), 'and the host border')
+  const here = findRoles(taskWindowHost(), 'here')[0]
+  assert.ok(here, 'the conversation on screen carries its chip')
+  assert.ok(String(here.style.color).includes('--dsw-alias-state-done-primary'), 'whose accent follows the host scheme')
+  tap('Escape')
+})
+
+check('every row carries a tag button that opens the picker', () => {
   seed([
-    { id: 'a', displayTitle: 'marked', updatedAt: 3000 },
-    { id: 'b', displayTitle: 'unmarked', updatedAt: 2000 },
+    { id: 'a', displayTitle: 'one', updatedAt: 3000 },
+    { id: 'b', displayTitle: 'two', updatedAt: 2000 },
   ])
-  fakeWindow.__dshVim.phase('a', 'code')
   tap('f')
   const rows = rowNodes()
-  assert.ok(stageBox(rows[0]), 'a marked row carries the stage control')
-  assert.ok(stageBox(rows[1]), 'an unmarked row carries it too — that is the point')
-  for (const key of STAGE_KEYS) {
-    assert.ok(stageWord(rows[1], key), `${expectedLabel(key)} must be on every row, marked or not`)
+  for (const row of rows) {
+    assert.ok(tagButton(row), 'every row carries a tag button')
+    assert.equal(tagButton(row).textContent, expectedLabel('tagsButton'), 'untagged rows read 标签')
   }
-  assert.equal(markedStage(rows[0]), 'phaseCode', 'the marked row lights its own stage')
-  assert.equal(markedStage(rows[1]), '', 'an unmarked row lights nothing')
+  fireOn(tagButton(rows[0]), 'mousedown', { preventDefault() {}, stopPropagation() {} })
+  assert.ok(findRoles(taskWindowHost(), 'tags')[0], 'the tag picker opens over the list')
+  assert.equal(opened.length, 0, 'pressing the tag button does not switch conversation')
+  assert.equal(fakeWindow.__dshVim.palette().open, true, 'the task window stays open')
+  tap('Escape', { target: body })
+  assert.equal(findRoles(taskWindowHost(), 'tags').length, 0, 'Escape puts the picker away')
+  assert.equal(fakeWindow.__dshVim.palette().open, true, 'and leaves the task window up')
   tap('Escape')
-  fakeWindow.__dshVim.clearPhases()
 })
 
-check('the stage key steps a conversation through the stages', () => {
+check('the tag picker offers 主线 and 副线 and toggles them on the selected row', () => {
   seed([{ id: 'a', displayTitle: 'one', updatedAt: 3000 }])
   tap('f')
-  const lit = () => markedStage(rowNodes()[0])
-  assert.equal(lit(), '', 'it starts unmarked')
   tap('s')
-  assert.equal(lit(), 'phaseDiscuss', 'first press is a discussion')
-  tap('s')
-  assert.equal(lit(), 'phaseCode', 'second press is code')
-  tap('s')
-  assert.equal(lit(), 'phaseCheck', 'third press is the check')
-  tap('s')
-  assert.equal(lit(), '', 'and the fourth takes it back off')
+  const popup = () => findRoles(taskWindowHost(), 'tags')[0]
+  const options = () => findRoles(popup(), 'tag-option')
+  assert.deepEqual(
+    options().map((node) => node.textContent),
+    ['主线', '副线'],
+    'the shipped vocabulary opens with the two starter tags'
+  )
+  fireOn(options()[0], 'mousedown', { preventDefault() {}, stopPropagation() {} })
+  assert.deepEqual(fakeWindow.__dshVim.tags('a'), ['main'], 'clicking a tag attaches it to the conversation')
+  assert.deepEqual(rowTagNames(rowNodes()[0]), ['主线'], 'the row shows the tag instead of the placeholder')
+  assert.equal(options()[0].getAttribute('aria-pressed'), 'true', 'the picked tag reads pressed')
+  fireOn(options()[1], 'mousedown', { preventDefault() {}, stopPropagation() {} })
+  assert.deepEqual(fakeWindow.__dshVim.tags('a'), ['main', 'side'], 'a conversation can carry several tags')
+  fireOn(options()[0], 'mousedown', { preventDefault() {}, stopPropagation() {} })
+  assert.deepEqual(fakeWindow.__dshVim.tags('a'), ['side'], 'pressing a picked tag takes it off again')
+  tap('Escape', { target: body })
   tap('Escape')
-  fakeWindow.__dshVim.clearPhases()
 })
 
-check('the stage key marks the selected row, not the one above it', () => {
+check('the tag key opens the picker for the selected row, not the one above it', () => {
   seed([
     { id: 'a', displayTitle: 'first', updatedAt: 3000 },
     { id: 'b', displayTitle: 'second', updatedAt: 2000 },
   ])
   tap('f')
   tap('s')
-  assert.equal(fakeWindow.__dshVim.phase('a'), 'discuss', 'the top row is selected')
-  assert.equal(fakeWindow.__dshVim.phase('b'), '', 'the row below it is untouched')
+  const popup = () => findRoles(taskWindowHost(), 'tags')[0]
+  fireOn(findRoles(popup(), 'tag-option')[0], 'mousedown', { preventDefault() {}, stopPropagation() {} })
+  assert.deepEqual(fakeWindow.__dshVim.tags('a'), ['main'], 'the top row is selected')
+  assert.deepEqual(fakeWindow.__dshVim.tags('b'), [], 'the row below it is untouched')
+  tap('Escape', { target: body })
   tap('Escape')
-  fakeWindow.__dshVim.clearPhases()
 })
 
-check('clicking a stage word marks that stage and does not switch conversation', () => {
+check('a new tag can be written with a chosen colour', () => {
   seed([{ id: 'a', displayTitle: 'one', updatedAt: 3000 }])
   tap('f')
-  assert.equal(opened.length, 0, 'nothing was switched to yet')
-  fireOn(stageWord(rowNodes()[0], 'phaseCheck'), 'mousedown', { preventDefault() {}, stopPropagation() {} })
-  assert.equal(fakeWindow.__dshVim.phase('a'), 'check', 'the click marked the word that was clicked')
-  assert.equal(opened.length, 0, 'and it did not travel to that conversation')
-  assert.equal(fakeWindow.__dshVim.palette().open, true, 'the window stayed open')
-  assert.equal(markedStage(rowNodes()[0]), 'phaseCheck', 'the control repainted with that stage lit')
+  tap('s')
+  const popup = () => findRoles(taskWindowHost(), 'tags')[0]
+  const input = findRoles(popup(), 'tag-new-name')[0]
+  input.value = '紧急'
+  fireOn(input, 'input', {})
+  const swatch = findRoles(popup(), 'tag-color').find((node) => node.getAttribute('data-color') === '#fb7185')
+  assert.ok(swatch, 'the colour picker offers the palette')
+  fireOn(swatch, 'mousedown', { preventDefault() {}, stopPropagation() {} })
+  assert.equal(findRoles(popup(), 'tag-new-name')[0].value, '紧急', 'picking a colour keeps the written name')
+  fireOn(findRoles(popup(), 'tag-new-add')[0], 'mousedown', { preventDefault() {}, stopPropagation() {} })
+  const all = fakeWindow.__dshVim.tags()
+  const made = all.tags.find((tag) => tag.name === '紧急')
+  assert.ok(made, 'the new tag joins the vocabulary')
+  assert.equal(made.color, '#fb7185', 'and wears the chosen colour')
+  assert.ok(findRoles(popup(), 'tag-option').some((node) => node.textContent === '紧急'), 'it shows in the picker at once')
+  tap('Escape', { target: body })
   tap('Escape')
-  fakeWindow.__dshVim.clearPhases()
 })
 
-check('clicking a word that is not the marked one moves the mark to it', () => {
+check('tags can be renamed, recoloured and deleted in the popup manage view', () => {
   seed([{ id: 'a', displayTitle: 'one', updatedAt: 3000 }])
-  fakeWindow.__dshVim.phase('a', 'discuss')
+  fakeWindow.__dshVim.tags('a', ['main', 'side'])
   tap('f')
-  fireOn(stageWord(rowNodes()[0], 'phaseCode'), 'mousedown', { preventDefault() {}, stopPropagation() {} })
-  assert.equal(fakeWindow.__dshVim.phase('a'), 'code', 'the mark moved rather than adding a second one')
-  assert.equal(markedStage(rowNodes()[0]), 'phaseCode', 'and only that word is lit')
+  tap('s')
+  const popup = () => findRoles(taskWindowHost(), 'tags')[0]
+  fireOn(findRoles(popup(), 'tags-manage')[0], 'mousedown', { preventDefault() {}, stopPropagation() {} })
+  const rows = () => findRoles(popup(), 'tag-manage-row')
+  assert.equal(rows().length, 2, 'the manage view lists every tag')
+  const nameInput = findRoles(rows()[0], 'tag-manage-name')[0]
+  nameInput.value = '主线任务'
+  fireOn(nameInput, 'keydown', { key: 'Enter', preventDefault() {}, stopPropagation() {} })
+  assert.equal(fakeWindow.__dshVim.tags().tags[0].name, '主线任务', 'Enter renames the tag in place')
+  const swatch = findRoles(rows()[0], 'tag-color').find((node) => node.getAttribute('data-color') === '#34d399')
+  fireOn(swatch, 'mousedown', { preventDefault() {}, stopPropagation() {} })
+  assert.equal(fakeWindow.__dshVim.tags().tags[0].color, '#34d399', 'a colour swatch recolours the tag')
+  assert.deepEqual(rowTagNames(rowNodes()[0]), ['主线任务', '副线'], 'the row behind shows the new name')
+  fireOn(findRoles(rows()[1], 'tag-manage-delete')[0], 'mousedown', { preventDefault() {}, stopPropagation() {} })
+  assert.equal(fakeWindow.__dshVim.tags().tags.length, 1, 'deleting drops the tag from the vocabulary')
+  assert.deepEqual(fakeWindow.__dshVim.tags('a'), ['main'], 'and from every conversation it was on')
+  tap('Escape', { target: body })
   tap('Escape')
-  fakeWindow.__dshVim.clearPhases()
 })
 
-check('clicking the lit word takes the mark off', () => {
+check('a tag is written where a later page can find it, and unknown tags are dropped', () => {
   seed([{ id: 'a', displayTitle: 'one', updatedAt: 3000 }])
-  fakeWindow.__dshVim.phase('a', 'code')
+  fakeWindow.__dshVim.tags('a', ['main', 'side'])
+  const written = JSON.parse(fakeStorage.getItem('dsh-vim/tags/v1') || '{}')
+  assert.deepEqual(written.sessions.a, ['main', 'side'], 'the assignment is left behind under its own key')
+  fakeStorage.setItem('dsh-vim/tags/v1', JSON.stringify({
+    v: 1,
+    tags: [{ id: 'main', name: '主线', color: '#a78bfa' }],
+    sessions: { a: ['main', 'ghost'] },
+  }))
+  assert.deepEqual(fakeWindow.__dshVim.tags('a'), ['main'], 'a tag id no longer in the vocabulary is dropped')
+})
+
+check('a tag outlives the list it was put on', () => {
+  fakeWindow.__dshVim.tags('forgotten', ['side'])
+  assert.deepEqual(fakeWindow.__dshVim.tags('forgotten'), ['side'], 'it is still tagged')
+  seed([{ id: 'a', displayTitle: 'one', updatedAt: 3000 }])
+  assert.deepEqual(fakeWindow.__dshVim.tags().sessions, { forgotten: ['side'] }, 'a tag outlives the list, on purpose')
+})
+
+check('a workspace heading carries tags from the shared vocabulary', () => {
+  registry.publish([], [
+    { workspaceId: 'w1', title: 'dsh-vim', path: '/work/dsh-vim', sessionIds: ['a'] },
+    { workspaceId: 'w2', title: 'api-service', path: '/work/api', sessionIds: ['b'] },
+  ])
+  seed([
+    { id: 'a', displayTitle: 'a', updatedAt: ago(1) },
+    { id: 'b', displayTitle: 'b', updatedAt: ago(2) },
+  ])
   tap('f')
-  assert.equal(markedStage(rowNodes()[0]), 'phaseCode', 'it starts marked')
-  fireOn(stageWord(rowNodes()[0], 'phaseCode'), 'mousedown', { preventDefault() {}, stopPropagation() {} })
-  assert.equal(fakeWindow.__dshVim.phase('a'), '', 'the second press cleared it')
-  assert.equal(markedStage(rowNodes()[0]), '', 'and nothing is lit any more')
+  const tagControl = (id) => findRoles(taskWindowHost(), 'workspace-tags')
+    .find((node) => node.getAttribute('data-workspace-id') === id)
+  const tagNames = (id) => findRoles(tagControl(id), 'workspace-tag').map((node) => node.textContent)
+  assert.equal(findRoles(taskWindowHost(), 'workspace-tags').length, 2, 'every workspace heading carries a tag control')
+  assert.equal(tagControl('w1').textContent, expectedLabel('tagsButton'), 'an untagged workspace reads 标签')
+  fireOn(tagControl('w1'), 'mousedown', { preventDefault() {}, stopPropagation() {} })
+  const popup = () => findRoles(taskWindowHost(), 'tags')[0]
+  assert.ok(popup(), 'the shared tags popup opens for the workspace')
+  assert.ok(String(popup().children.some((node) => node.getAttribute('data-role') === 'tags-hint' && node.textContent === expectedLabel('tagsWorkspaceHint'))), 'the hint names the workspace')
+  fireOn(findRoles(popup(), 'tag-option')[0], 'mousedown', { preventDefault() {}, stopPropagation() {} })
+  assert.deepEqual(tagNames('w1'), ['主线'], 'the picked tag shows on the workspace heading')
+  assert.deepEqual(fakeWindow.__dshVim.tags('a'), [], 'the conversation in it is untouched')
+  const written = JSON.parse(fakeStorage.getItem('dsh-vim/tags/v1') || '{}')
+  assert.deepEqual(written.workspaces.w1, ['main'], 'the workspace assignment is stored under workspaces')
+  fireOn(findRoles(popup(), 'tag-option')[1], 'mousedown', { preventDefault() {}, stopPropagation() {} })
+  assert.deepEqual(tagNames('w1'), ['主线', '副线'], 'a workspace can carry several tags')
+  fireOn(findRoles(popup(), 'tag-option')[0], 'mousedown', { preventDefault() {}, stopPropagation() {} })
+  assert.deepEqual(tagNames('w1'), ['副线'], 'pressing a picked tag takes it off the workspace')
+  tap('Escape', { target: body })
   tap('Escape')
-  fakeWindow.__dshVim.clearPhases()
 })
 
-check('a stage is written where a later page can find it', () => {
-  seed([{ id: 'a', displayTitle: 'one', updatedAt: 3000 }])
-  fakeWindow.__dshVim.phase('a', 'check')
-  const written = JSON.parse(fakeStorage.getItem('dsh-vim/phases/v1') || '{}')
-  assert.deepEqual(written, { a: 'check' }, 'the stage is left behind under its own key')
-  fakeWindow.__dshVim.clearPhases()
-})
-
-check('a stage this build cannot label is not shown as one', () => {
-  seed([{ id: 'a', displayTitle: 'one', updatedAt: 3000 }])
-  // The control reads whatever the ledger holds, so an unknown value from an
-  // older build is what the row must show too — never a word this build cannot
-  // say, and never a lit word standing for something else.
-  fakeWindow.__dshVim.phase('a', 'code')
-  fakeWindow.__dshVim.phase('b', 'from-an-older-build')
-  assert.equal(fakeWindow.__dshVim.phase('b'), '', 'a value outside the vocabulary reads as no stage')
+check('deleting a tag drops it from workspaces too, and old stores still load', () => {
+  registry.publish([], [
+    { workspaceId: 'w1', title: 'dsh-vim', path: '/work/dsh-vim', sessionIds: ['a'] },
+  ])
+  seed([{ id: 'a', displayTitle: 'a', updatedAt: ago(1) }])
+  fakeStorage.setItem('dsh-vim/tags/v1', JSON.stringify({
+    v: 1,
+    tags: [{ id: 'main', name: '主线', color: '#a78bfa' }, { id: 'side', name: '副线', color: '#60a5fa' }],
+    sessions: { a: ['main'] },
+  }))
   tap('f')
-  assert.equal(markedStage(rowNodes()[0]), 'phaseCode', 'the known stage is the one lit')
+  assert.equal(findRoles(taskWindowHost(), 'workspace-tags')[0].textContent, expectedLabel('tagsButton'), 'a store without workspaces still opens')
+  fireOn(findRoles(taskWindowHost(), 'workspace-tags')[0], 'mousedown', { preventDefault() {}, stopPropagation() {} })
+  const popup = () => findRoles(taskWindowHost(), 'tags')[0]
+  fireOn(findRoles(popup(), 'tag-option')[0], 'mousedown', { preventDefault() {}, stopPropagation() {} })
+  fireOn(findRoles(popup(), 'tags-manage')[0], 'mousedown', { preventDefault() {}, stopPropagation() {} })
+  fireOn(findRoles(popup(), 'tag-manage-delete')[0], 'mousedown', { preventDefault() {}, stopPropagation() {} })
+  const written = JSON.parse(fakeStorage.getItem('dsh-vim/tags/v1'))
+  assert.equal(written.workspaces && written.workspaces.w1, undefined, 'the deleted tag leaves the workspace')
+  assert.deepEqual(fakeWindow.__dshVim.tags('a'), [], 'and leaves the conversation')
+  tap('Escape', { target: body })
   tap('Escape')
-  fakeWindow.__dshVim.clearPhases()
-})
-
-check('a stage outlives the list it was marked on', () => {
-  fakeWindow.__dshVim.phase('forgotten', 'code')
-  assert.equal(fakeWindow.__dshVim.phase('forgotten'), 'code', 'it is still marked')
-  seed([{ id: 'a', displayTitle: 'one', updatedAt: 3000 }])
-  assert.deepEqual(fakeWindow.__dshVim.phase(), { forgotten: 'code' }, 'a stage outlives the list, on purpose')
-  fakeWindow.__dshVim.clearPhases()
 })
 
 check('the list is capped so a long history cannot flood the window', () => {
@@ -172,13 +253,18 @@ check('archiving while the window is open drops the row', () => {
   tap('Escape')
 })
 
-check('empty provisional slots are not offered', () => {
+check('a blank conversation created today is listed while an old placeholder is not', () => {
   seed([
     { id: 'real', displayTitle: 'real', updatedAt: ago(1) },
-    { id: 'empty', displayTitle: 'New chat', updatedAt: ago(0.5), blank: true },
+    { id: 'freshBlank', displayTitle: 'New chat', updatedAt: ago(0.5), blank: true },
+    { id: 'oldBlank', displayTitle: 'New chat', updatedAt: ago(30), blank: true },
   ])
   tap('f')
-  assert.deepEqual(fakeWindow.__dshVim.palette().rows.map((r) => r.id), ['real'])
+  assert.deepEqual(
+    fakeWindow.__dshVim.palette().rows.map((r) => r.id),
+    ['freshBlank', 'real'],
+    'today’s blank shows; the cross-day placeholder does not'
+  )
   tap('Escape')
 })
 
@@ -224,8 +310,8 @@ check('the window opens with the selection on the conversation on screen', () =>
   assert.equal(state.rows[state.index].id, 'here', 'the selection is the row you are already in')
   assert.equal(state.index, 1, 'which is not the top of the list')
   const rows = rowNodes()
-  assert.equal(rows[0].children[0].textContent, 'touched later', 'the newer row keeps the top')
-  assert.equal(rows[1].children[0].textContent, 'where I am', 'and the row you are in stays in its place')
+  assert.equal(nameText(rows[0]), 'touched later', 'the newer row keeps the top')
+  assert.equal(nameText(rows[1]), 'where I am', 'and the row you are in stays in its place')
   assert.deepEqual(
     rows.map((row) => (hereChip(row) ? hereChip(row).textContent : null)),
     [null, expectedLabel('current')],
@@ -261,7 +347,7 @@ check('switching conversations never reorders the list', () => {
   tap('Escape')
 })
 
-check('the state leads the row, and the here chip follows the name', () => {
+check('the state leads the row, and the here chip rides inside the name cell', () => {
   seed([
     { id: 'elsewhere', displayTitle: 'touched later', updatedAt: ago(0.01) },
     { id: 'here', displayTitle: 'where I am', updatedAt: ago(3), retainedBy: { mainView: 1 } },
@@ -279,33 +365,23 @@ check('the state leads the row, and the here chip follows the name', () => {
   const tag = hereChip(rows[hereAt])
   const chip = stateChip(rows[hereAt])
   assert.ok(chip, 'and a state chip to lay out beside it')
-  // The state is the row's first cell now: the window exists to answer "what
-  // needs me", so the row answers it at the edge every row is read from. The
-  // name follows, then the here tag, then the run of metadata.
   assert.equal(chip.style.gridColumn, '1', 'the state leads the row')
-  assert.equal(tag.style.gridColumn, '3', 'the tag sits after the name')
-  assert.equal(stageBox(rows[hereAt]).style.gridColumn, '4', 'and the stage after the tag')
+  const name = rows[hereAt].children[0]
+  assert.equal(name.style.gridColumn, '2', 'the name keeps its own column')
+  assert.ok(name.children.includes(tag), 'the here chip rides inside the name cell')
+  assert.equal(tagButton(rows[hereAt]).style.gridColumn, '4', 'and the tag button follows actions')
   // Every row reserves the same columns, so the state and time of the other row
   // start at the same x as the ones on this row.
   assert.equal(rows[0].style.gridTemplateColumns, rows[1].style.gridTemplateColumns)
   const tracks = rightTracks(rows[hereAt])
-  assert.equal(tracks.length, 4, `tag, stage, turns, time: got ${tracks.join(' | ')}`)
-  assert.equal(
-    tracks[0],
-    tag.scrollWidth + 'px',
-    'the tag column is fitted to the tag, like every other right-hand column'
-  )
-  assert.equal(tag.style.justifySelf, 'end', 'and the tag sits on the right of its column')
-  assert.equal(tag.style.whiteSpace, 'nowrap', 'a measured cell is one line')
+  assert.equal(tracks.length, 4, `actions, tags, turns, time: got ${tracks.join(' | ')}`)
+  assert.match(tracks.join(' '), /^\d+px \d+px \d+px \d+px$/, 'the right-hand columns are fitted once for the list')
+  assert.equal(tag.style.whiteSpace, 'nowrap', 'the tag stays on one line')
   assert.equal(chip.style.justifySelf, 'start', 'the state chip starts at the same x on every row')
   assert.ok(
     rows[hereAt].children.every((cell) => cell.style.gridRow === '1'),
     'the status leads visually without creating a second implicit grid row'
   )
-  // The point of the whole move: a name behind a tag starts where every other
-  // name starts, instead of after a prefix only that row was given.
-  const name = rows[hereAt].children[0]
-  assert.equal(name.style.gridColumn, '2', 'the name keeps its own column')
   assert.equal(
     rows[0].children[0].style.gridColumn,
     name.style.gridColumn,
@@ -324,15 +400,13 @@ check('with nothing on screen the tag column is not reserved', () => {
   assert.equal(hereChip(rows[0]), null, 'no row claims to be where you are')
   assert.equal(
     rightTracks(rows[0]).length,
-    3,
-    'and the list keeps its three right-hand columns rather than an empty one'
+    4,
+    'and the list keeps its four right-hand columns rather than an empty one'
   )
   tap('Escape')
 })
 
-check('a tag on one row costs every row the same column, not only that one', () => {
-  // The price of the move, stated as an assertion so it cannot be forgotten:
-  // the column is shared, so rows with no tag give up the width as well.
+check('the here chip costs no shared column', () => {
   seed([{ id: 'a', displayTitle: 'a', updatedAt: ago(1) }])
   tap('f')
   const bare = rightTracks(rowNodes()[0]).length
@@ -343,7 +417,7 @@ check('a tag on one row costs every row the same column, not only that one', () 
   ])
   tap('f')
   const rows = rowNodes()
-  assert.equal(rightTracks(rows[0]).length, bare + 1, 'one column more for the tag')
+  assert.equal(rightTracks(rows[0]).length, bare, 'the right-hand tracks stay the same')
   assert.ok(hereChip(rows[1]), 'the row on screen carries the tag')
   assert.equal(hereChip(rows[0]), null, 'a row with nothing to say carries no tag')
   assert.equal(
@@ -371,7 +445,7 @@ check('a conversation on screen that the filters hide reserves no column', () =>
   )
   assert.equal(
     rightTracks(rows[0]).length,
-    3,
+    4,
     'so its tag leaves no empty column behind'
   )
   tap('Escape')
@@ -618,6 +692,44 @@ check('the arrow keys move the selection too', () => {
   assert.equal(fakeWindow.__dshVim.palette().index, 1)
   tap('ArrowUp')
   assert.equal(fakeWindow.__dshVim.palette().index, 0)
+  tap('Escape')
+})
+
+check('a step down repaints the highlight, not the list', () => {
+  seed([
+    { id: 'a', displayTitle: 'a', updatedAt: 3000 },
+    { id: 'b', displayTitle: 'b', updatedAt: 2000 },
+    { id: 'c', displayTitle: 'c', updatedAt: 1000 },
+  ])
+  tap('f')
+  const before = rowNodes()
+  tap('d')
+  const after = rowNodes()
+  assert.equal(after[0], before[0], 'the row elements are kept across a move')
+  assert.equal(after[0].getAttribute('aria-selected'), 'false', 'the old row gives up the mark')
+  assert.equal(after[1].getAttribute('aria-selected'), 'true', 'and the new row wears it')
+  assert.equal(after[0].style.boxShadow, '', 'the old row drops the selection bar')
+  assert.equal(after[0].style.background, '', 'and its highlight background')
+  assert.ok(String(after[1].style.boxShadow).includes('inset'), 'the new row wears the selection bar')
+  assert.equal(after[1].children[0].style.fontWeight, '500', 'and its title brightens')
+  assert.equal(after[0].children[0].style.fontWeight, '', 'while the old title returns to rest')
+  tap('Escape')
+})
+
+check('a feed tick that changes nothing on screen keeps the rows', () => {
+  seed([
+    { id: 'a', displayTitle: 'a', updatedAt: 3000 },
+    { id: 'b', displayTitle: 'b', updatedAt: 2000 },
+  ])
+  tap('f')
+  const before = rowNodes()
+  feed.publish(['a', 'b'], {
+    a: { id: 'a', displayTitle: 'a', updatedAt: 3000 },
+    b: { id: 'b', displayTitle: 'b', updatedAt: 2000 },
+  })
+  const after = rowNodes()
+  assert.equal(after[0], before[0], 'an identical snapshot does not rebuild the list')
+  assert.equal(after[1], before[1])
   tap('Escape')
 })
 
@@ -943,22 +1055,96 @@ check('the footer advertises the archive key', () => {
   tap('Escape')
 })
 
+checkAsync('p pins the selected row at the top of its workspace, and p again unpins it', async () => {
+  registry.publish([], [
+    { workspaceId: 'w1', title: 'dsh-vim', path: '/work/dsh-vim', sessionIds: ['a', 'b'] },
+  ])
+  seed([
+    { id: 'a', displayTitle: 'first', updatedAt: ago(1) },
+    { id: 'b', displayTitle: 'second', updatedAt: ago(2) },
+  ])
+  tap('f')
+  assert.deepEqual(renderedRowIds(), ['a', 'b'])
+  tap('d')
+  tap('p')
+  await flush()
+  assert.deepEqual(pins.calls, [{ sessionId: 'b', pinned: true }], 'the host pin action is used')
+  assert.deepEqual(renderedRowIds(), ['b', 'a'], 'the pinned row leads its workspace')
+  assert.deepEqual(fakeWindow.__dshVim.palette().pinned, ['b'], 'the host pin record is read back')
+  const marker = rowNodes()[0].children[0].children.find((c) => c.getAttribute('data-role') === 'pin')
+  assert.ok(marker, 'the pinned row carries a visible mark')
+  assert.equal(marker.textContent, expectedLabel('pinned'))
+  assert.equal(
+    rowNodes()[0].children[0].children.indexOf(marker),
+    rowNodes()[0].children[0].children.length - 1,
+    'the pin tag sits after the conversation name'
+  )
+  tap('p')
+  await flush()
+  assert.deepEqual(pins.calls[1], { sessionId: 'b', pinned: false }, 'the second press unpins')
+  assert.deepEqual(renderedRowIds(), ['a', 'b'], 'and the row returns to its fixed place')
+  assert.equal(
+    rowNodes()[1].children[0].children.some((c) => c.getAttribute('data-role') === 'pin'),
+    false,
+    'the mark comes off with the pin'
+  )
+  tap('Escape')
+})
+
+check('a pin made in the sidebar is already at the top of its workspace', () => {
+  registry.publish(
+    [],
+    [{ workspaceId: 'w1', title: 'dsh-vim', path: '/work/dsh-vim', sessionIds: ['a', 'b', 'c'] }],
+    ['c']
+  )
+  seed([
+    { id: 'a', displayTitle: 'a', updatedAt: todayAt(3) },
+    { id: 'b', displayTitle: 'b', updatedAt: todayAt(2) },
+    { id: 'c', displayTitle: 'c', updatedAt: todayAt(1) },
+  ])
+  tap('f')
+  assert.deepEqual(renderedRowIds(), ['c', 'a', 'b'], 'host pins lead without disturbing the rest of the order')
+  assert.ok(
+    rowNodes()[0].children[0].children.some((child) => child.getAttribute('data-role') === 'pin'),
+    'and the row shows it was pinned'
+  )
+  tap('Escape')
+})
+
+checkAsync('archiving in a workspace keeps the workspace heading and the remaining order', async () => {
+  registry.publish([], [
+    { workspaceId: 'w1', title: 'dsh-vim', path: '/work/dsh-vim', sessionIds: ['a', 'b', 'c'] },
+  ])
+  seed([
+    { id: 'a', displayTitle: 'a', updatedAt: ago(1) },
+    { id: 'b', displayTitle: 'b', updatedAt: ago(2) },
+    { id: 'c', displayTitle: 'c', updatedAt: ago(3) },
+  ])
+  tap('f')
+  tap('d')
+  tap('g')
+  await flush()
+  assert.deepEqual(renderedRowIds(), ['a', 'c'], 'the archived row leaves, the rest keep their places')
+  assert.deepEqual(sectionNames(), ['dsh-vim'], 'the workspace heading stays')
+  assert.equal(fakeWindow.__dshVim.palette().open, true, 'the window stays open')
+})
+
 check('the rename key cannot collide with the rest of its group', () => {
   const rejected = fakeWindow.__dshVim.update({ paletteRenameKey: 'f' })
   assert.equal(rejected.error, 'conflict', 'the open key and the rename key are one group')
   assert.equal(fakeWindow.__dshVim.settings().paletteRenameKey, 'r')
 
   seed([{ id: 'a', displayTitle: 'a', updatedAt: ago(1) }])
-  fakeWindow.__dshVim.update({ paletteRenameKey: 'n' })
+  fakeWindow.__dshVim.update({ paletteRenameKey: 'y' })
   tap('f')
   tap('r')
   assert.equal(renameBox(), null, 'the old key must stop renaming')
-  tap('n')
+  tap('y')
   assert.ok(renameBox(), 'and the new one must start')
   tap('Escape')
 })
 
-check('every row names its own folder, and no heading says it for a group', () => {
+check('rows are grouped under their workspace, and the heading says which', () => {
   registry.publish([], [
     { workspaceId: 'w1', title: 'dsh-vim', path: 'G:\\桌面\\dsh-vim', sessionIds: ['a'] },
     { workspaceId: 'w2', title: 'api-service', path: 'G:\\work\\api-service', sessionIds: ['b'] },
@@ -972,17 +1158,22 @@ check('every row names its own folder, and no heading says it for a group', () =
   const rows = rowNodes()
   assert.deepEqual(
     sectionNames(),
-    [expectedLabel('groupRecent')],
-    'there is one browsing heading, and it does not name a folder'
+    ['dsh-vim', 'api-service', expectedLabel('groupUngrouped')],
+    'each workspace is a fixed heading, and loose rows get their own'
   )
-  assert.equal(folderPrefix(rows[0]).textContent, 'dsh-vim', 'each row carries its own folder')
-  assert.equal(folderPrefix(rows[1]).textContent, 'api-service', 'including the second folder')
-  assert.equal(folderPrefix(rows[2]), null, 'and a row no folder accounts for carries none')
-  assert.equal(nameText(rows[0]), 'in a named folder', 'the name still follows the prefix')
+  assert.deepEqual(
+    fakeWindow.__dshVim.palette().rows.map((r) => r.id),
+    ['a', 'b', 'c'],
+    'rows stay under the workspace they belong to'
+  )
+  assert.equal(folderPrefix(rows[0]), null, 'the heading already names the workspace')
+  assert.equal(folderPrefix(rows[1]), null, 'so no row repeats it as a prefix')
+  assert.equal(folderPrefix(rows[2]), null, 'and the loose row keeps just its name')
+  assert.equal(nameText(rows[0]), 'in a named folder', 'the name is the whole name cell')
   tap('Escape')
 })
 
-check('the list is ordered by recency, not by folder', () => {
+check('workspace order is fixed, not recency order', () => {
   registry.publish([], [
     { workspaceId: 'w2', title: 'second', path: 'G:\\work\\second', sessionIds: ['c'] },
     { workspaceId: 'w1', title: 'first', path: 'G:\\work\\first', sessionIds: ['a', 'b'] },
@@ -993,120 +1184,1896 @@ check('the list is ordered by recency, not by folder', () => {
     { id: 'c', displayTitle: 'c', updatedAt: ago(3) },
   ])
   tap('f')
-  // The registry order is no longer the order of anything: `c` is newest and
-  // leads, even though its folder is listed second, and `a` and `b` are no
-  // longer held together as a block.
   assert.deepEqual(
     fakeWindow.__dshVim.palette().rows.map((r) => r.id),
-    ['a', 'b', 'c'],
-    'plain recency decides, whatever folder a row is in'
+    ['c', 'a', 'b'],
+    'the registry workspace order decides; recency does not lift a row across groups'
   )
   assert.deepEqual(
     sectionNames(),
-    [expectedLabel('groupRecent')],
-    'and no folder gets a heading of its own'
+    ['second', 'first'],
+    'each workspace names its own block'
   )
   tap('Escape')
 })
 
-check('a busy folder cannot starve a quiet one out of the list', () => {
-  // The bug this flattening fixes: the cap used to be spent folder by folder in
-  // registry order, so thirty conversations in the first folder took the whole
-  // batch and the second folder — holding the two newest conversations on the
-  // list — never appeared at all.
-  const busy = []
-  for (let i = 0; i < 30; i++) busy.push('busy' + i)
+check('every conversation active today is shown and there is no More seat in workspace mode', () => {
+  const was = Date.now()
+  const noon = new Date(was)
+  noon.setHours(12, 0, 0, 0)
+  setNow(noon.getTime())
+  try {
+    const busy = []
+    for (let i = 0; i < 30; i++) busy.push('busy' + i)
+    registry.publish([], [
+      { workspaceId: 'w1', title: 'busy', path: 'G:\\work\\busy', sessionIds: busy },
+      { workspaceId: 'w2', title: 'quiet', path: 'G:\\work\\quiet', sessionIds: ['q1', 'q2'] },
+    ])
+    const rows = busy.map((id, i) => ({ id, displayTitle: id, updatedAt: i < 6 ? ago(1) : ago(30) }))
+    rows.push({ id: 'q1', displayTitle: 'q1', updatedAt: ago(0.5) })
+    rows.push({ id: 'q2', displayTitle: 'q2', updatedAt: ago(30) })
+    seed(rows)
+    tap('f')
+    const shown = fakeWindow.__dshVim.palette().rows.map((r) => r.id)
+    assert.deepEqual(shown, busy.slice(0, 6).concat(['q1']), 'all today-active rows show, regardless of the workspace share')
+    assert.ok(!sectionNames().includes(expectedLabel('groupMore')), 'there is no More seat to open old rows')
+    assert.equal(moreHeadingNode(), null, 'and nothing offers older conversations as a paging seat')
+    tap('Escape')
+  } finally {
+    setNow(was)
+  }
+})
+
+check('a workspace with nothing active today is not listed', () => {
+  const was = Date.now()
+  const noon = new Date(was)
+  noon.setHours(12, 0, 0, 0)
+  setNow(noon.getTime())
+  try {
+    registry.publish([], [
+      { workspaceId: 'w1', title: 'first', path: 'G:\\work\\first', sessionIds: ['a0', 'a1', 'a2'] },
+    ])
+    seed([
+      { id: 'a0', displayTitle: 'a0', updatedAt: ago(50) },
+      { id: 'a1', displayTitle: 'a1', updatedAt: ago(30) },
+      { id: 'a2', displayTitle: 'a2', updatedAt: ago(40) },
+    ])
+    tap('f')
+    assert.deepEqual(fakeWindow.__dshVim.palette().rows.map((r) => r.id), [], 'nothing active today means no rows')
+    assert.equal(findRoles(taskWindowHost(), 'section-name').length, 0, 'and the quiet workspace heading goes with them')
+    const toggle = findRoles(taskWindowHost(), 'f-restore')[0]
+    assert.equal(toggle.style.display, 'none', 'with no earlier content day there is nothing to restore')
+    tap('Escape')
+  } finally {
+    setNow(was)
+  }
+})
+
+check('updatedAt and sidebar recency never reorder a workspace', () => {
   registry.publish([], [
-    { workspaceId: 'w1', title: 'busy', path: 'G:\\work\\busy', sessionIds: busy },
-    { workspaceId: 'w2', title: 'quiet', path: 'G:\\work\\quiet', sessionIds: ['q1', 'q2'] },
+    { workspaceId: 'w1', title: 'fixed', path: 'G:\\work\\fixed', sessionIds: ['a', 'b', 'c'] },
   ])
-  const rows = busy.map((id, i) => ({ id, displayTitle: id, updatedAt: ago(1 + i * 0.01) }))
-  rows.push({ id: 'q1', displayTitle: 'q1', updatedAt: ago(0.1) })
-  rows.push({ id: 'q2', displayTitle: 'q2', updatedAt: ago(0.2) })
-  seed(rows)
+  seed([
+    { id: 'a', displayTitle: 'a', updatedAt: ago(1) },
+    { id: 'b', displayTitle: 'b', updatedAt: ago(2) },
+    { id: 'c', displayTitle: 'c', updatedAt: ago(3) },
+  ])
   tap('f')
-  const shown = fakeWindow.__dshVim.palette().rows.map((r) => r.id)
-  assert.ok(shown.includes('q1') && shown.includes('q2'), 'the newest conversations must be shown')
-  assert.deepEqual(shown.slice(0, 2), ['q1', 'q2'], 'and being newest, they lead the list')
+  assert.deepEqual(renderedRowIds(), ['a', 'b', 'c'], 'the first sight fixes the order')
+  // The feed now says c is newest, and the sidebar's member list has moved c
+  // to the top; none of that is allowed to move a row here.
+  seed([
+    { id: 'a', displayTitle: 'a', updatedAt: todayAt(1) },
+    { id: 'b', displayTitle: 'b', updatedAt: todayAt(2) },
+    { id: 'c', displayTitle: 'c', updatedAt: todayAt(3) },
+  ])
+  registry.publish([], [
+    { workspaceId: 'w1', title: 'fixed', path: 'G:\\work\\fixed', sessionIds: ['c', 'a', 'b'] },
+  ])
+  assert.deepEqual(renderedRowIds(), ['a', 'b', 'c'], 'a processed conversation does not jump to the top')
   tap('Escape')
 })
 
-check('More has one heading for many folders, so its rows name their own', () => {
+check('a new conversation is added at the bottom once, and then keeps its place', () => {
   registry.publish([], [
-    { workspaceId: 'w1', title: 'dsh-vim', path: 'G:\\桌面\\dsh-vim', sessionIds: ['a', 'old1', 'old2'] },
-    { workspaceId: 'w2', title: '', path: 'G:\\work\\api-service', sessionIds: ['old3'] },
+    { workspaceId: 'w1', title: 'fixed', path: 'G:\\work\\fixed', sessionIds: ['a', 'b'] },
   ])
   seed([
-    { id: 'a', displayTitle: 'today', updatedAt: ago(1) },
-    { id: 'old1', displayTitle: 'older one', updatedAt: ago(20) },
-    { id: 'old2', displayTitle: 'older two', updatedAt: ago(30) },
-    { id: 'old3', displayTitle: 'older three', updatedAt: ago(40) },
+    { id: 'a', displayTitle: 'a', updatedAt: ago(1) },
+    { id: 'b', displayTitle: 'b', updatedAt: ago(2) },
   ])
   tap('f')
-  clickMore()
-  const rows = rowNodes()
+  assert.deepEqual(renderedRowIds(), ['a', 'b'])
+  tap('Escape')
+  registry.publish([], [
+    { workspaceId: 'w1', title: 'fixed', path: 'G:\\work\\fixed', sessionIds: ['new', 'a', 'b'] },
+  ])
+  seed([
+    { id: 'new', displayTitle: 'new', updatedAt: ago(0.01) },
+    { id: 'a', displayTitle: 'a', updatedAt: ago(1) },
+    { id: 'b', displayTitle: 'b', updatedAt: ago(2) },
+  ])
+  tap('f')
+  assert.deepEqual(renderedRowIds(), ['a', 'b', 'new'], 'the new row joins the bottom once')
+  tap('Escape')
+})
+
+/** The mounted task window host element, or null. */
+function taskWindowHost() {
+  return body.children[body.children.length - 1] || null
+}
+
+/** Every node under a root carrying a data-role, in document order. */
+function findRoles(root, role) {
+  const out = []
+  if (!root) return out
+  ;(function walk(node) {
+    if (node.getAttribute && node.getAttribute('data-role') === role) out.push(node)
+    for (const child of node.children || []) walk(child)
+  })(root)
+  return out
+}
+
+checkAsync('the configuration dialog owns workspace visibility and order', async () => {
+  registry.publish([], [
+    { workspaceId: 'w1', title: 'first', path: 'G:\\work\\first', sessionIds: ['a'] },
+    { workspaceId: 'w2', title: 'second', path: 'G:\\work\\second', sessionIds: ['b'] },
+  ])
+  seed([
+    { id: 'a', displayTitle: 'a', updatedAt: ago(1) },
+    { id: 'b', displayTitle: 'b', updatedAt: ago(2) },
+  ])
+  tap('f')
+  assert.equal(findRoles(taskWindowHost(), 'workspace-up').length, 0, 'the list carries no move arrows')
+  assert.equal(findRoles(taskWindowHost(), 'workspace-down').length, 0)
+  assert.equal(findRoles(taskWindowHost(), 'filter-workspace').length, 0, 'and no filter chips')
+  assert.ok(findRoles(taskWindowHost(), 'config-open')[0], 'the header offers the configuration button')
+  tap('c')
+  assert.ok(findRoles(taskWindowHost(), 'palette-config')[0], 'the configuration dialog opens over the list')
+  opened.length = 0
+  const rows = findRoles(taskWindowHost(), 'config-row')
+  assert.deepEqual(rows.map((row) => row.getAttribute('data-workspace-id')), ['w1', 'w2'])
+  const down = findRoles(rows[0], 'config-down')[0]
+  assert.ok(down, 'each workspace row offers a down button')
+  fireOn(down, 'mousedown', { preventDefault() {}, stopPropagation() {} })
+  await flush()
+  assert.deepEqual(workspaceMoves.calls, [{ workspaceId: 'w1', beforeWorkspaceId: undefined }])
   assert.deepEqual(
-    sectionNames(),
-    [expectedLabel('groupRecent'), expectedLabel('groupMore')],
-    'the recent row is under the browsing heading, the older ones under the seat'
+    registry.getSnapshot().items.map((item) => item.workspaceId),
+    ['w2', 'w1'],
+    'the host workspace order changes, so the sidebar follows it too'
   )
-  assert.equal(folderPrefix(rows[0]).textContent, 'dsh-vim', 'the recent row names its folder too')
-  assert.equal(nameText(rows[0]), 'today', 'and the name follows the prefix')
-  assert.equal(folderPrefix(rows[1]).textContent, 'dsh-vim', 'a row under More says which folder it is')
-  assert.equal(folderPrefix(rows[2]).textContent, 'dsh-vim', 'as does its folder mate')
-  assert.equal(
-    folderPrefix(rows[3]).textContent,
-    'api-service',
-    'a folder with no title reads as its last segment'
+  assert.deepEqual(renderedRowIds(), ['b', 'a'], 'the blocks swap in the window')
+  assert.deepEqual(opened, [], 'and switches nothing')
+  assert.deepEqual(
+    findRoles(taskWindowHost(), 'config-row').map((row) => row.getAttribute('data-workspace-id')),
+    ['w2', 'w1'],
+    'the dialog redraws in the new order'
   )
-  assert.equal(nameText(rows[1]), 'older one', 'and the conversation name still follows it')
+  const up = findRoles(findRoles(taskWindowHost(), 'config-row')[1], 'config-up')[0]
+  assert.ok(up, 'the moved workspace now offers an up button')
+  fireOn(up, 'mousedown', { preventDefault() {}, stopPropagation() {} })
+  await flush()
+  assert.deepEqual(workspaceMoves.calls[1], { workspaceId: 'w1', beforeWorkspaceId: 'w2' })
+  assert.deepEqual(renderedRowIds(), ['a', 'b'])
   tap('Escape')
+  assert.equal(fakeWindow.__dshVim.palette().open, true, 'Escape closes only the dialog')
+  assert.equal(findRoles(taskWindowHost(), 'palette-config').length, 0, 'and the dialog is gone')
+  tap('Escape')
+  assert.equal(fakeWindow.__dshVim.palette().open, false, 'a second Escape leaves the window')
 })
 
-check('the folder prefix is text in the name cell, not a column', () => {
-  registry.publish([], [{ workspaceId: 'w1', title: 'a-much-longer-folder-name', path: 'G:\\work\\api', sessionIds: ['old'] }])
+/** The search field of the mounted task window, or null. */
+function searchField() {
+  const host = body.children[body.children.length - 1]
+  if (!host) return null
+  const stack = [host]
+  while (stack.length) {
+    const node = stack.pop()
+    if (node.getAttribute && node.getAttribute('data-role') === 'search') return node
+    for (const child of node.children || []) stack.push(child)
+  }
+  return null
+}
+
+check('the search key focuses the field, and typing filters workspaces and titles', () => {
+  registry.publish([], [
+    { workspaceId: 'w1', title: 'dsh-vim', path: '/work/dsh-vim', sessionIds: ['a', 'b'] },
+    { workspaceId: 'w2', title: 'api-service', path: '/work/api', sessionIds: ['c'] },
+  ])
   seed([
-    { id: 'a', displayTitle: 'a name', updatedAt: ago(1) },
-    { id: 'old', displayTitle: 'an older name', updatedAt: ago(40) },
+    { id: 'a', displayTitle: 'search box work', updatedAt: ago(1) },
+    { id: 'b', displayTitle: 'other task', updatedAt: ago(2) },
+    { id: 'c', displayTitle: 'endpoint fix', updatedAt: ago(3) },
   ])
   tap('f')
-  const before = rowNodes()[0].style.gridTemplateColumns
-  clickMore()
-  const rows = rowNodes()
-  const prefix = folderPrefix(rows[1])
-  assert.ok(prefix, 'the row that arrived from More names its folder')
-  assert.ok(!prefix.style.gridColumn, 'the prefix claims no grid line of its own')
-  assert.equal(
-    rows[1].children.some((cell) => cell.getAttribute('data-role') === 'folder'),
-    false,
-    'so it is not a cell of the row either, and cannot become a column by accident'
-  )
-  assert.equal(rows[1].children[0].style.gridColumn, '2', 'the name cell is still the name column')
-  assert.equal(prefix.style.opacity, '0.5', 'and the prefix reads as dimmed text rather than as a badge')
-  assert.ok(!prefix.style.background, 'a pill behind it would put the block back to what it was')
-  // The price of the old column, now gone: pressing More cannot move a row that
-  // was already on screen, because nothing that is already there is measured.
-  assert.equal(
-    rows[0].style.gridTemplateColumns,
-    before,
-    'the template the first row was laid out with is the one it keeps'
-  )
-  assert.equal(rows.length, 2, 'and the older row did arrive')
+  tap('/')
+  const field = searchField()
+  assert.ok(field, 'the window carries a search field')
+  assert.equal(fakeDocument.activeElement, field, 'the search key moves the caret into it')
+  field.value = 'endpoint'
+  fireOn(field, 'input', { type: 'input' })
+  assert.deepEqual(renderedRowIds(), ['c'], 'a conversation title match filters the list')
+  field.value = 'dsh-vim'
+  fireOn(field, 'input', { type: 'input' })
+  assert.deepEqual(renderedRowIds(), ['a', 'b'], 'a workspace name match keeps all of its rows')
+  field.value = 'nothing matches'
+  fireOn(field, 'input', { type: 'input' })
+  assert.deepEqual(renderedRowIds(), [], 'no match leaves no rows')
+  pressIn(field, 'Escape')
+  assert.equal(fakeWindow.__dshVim.palette().open, true, 'Escape in the field clears the query first')
+  assert.deepEqual(renderedRowIds(), ['a', 'b', 'c'], 'and the full list comes back')
+  pressIn(field, 'Escape')
+  assert.equal(fakeWindow.__dshVim.palette().open, false, 'a second Escape leaves the window')
+})
+
+check('space in the task window focuses the search box too', () => {
+  registry.publish([], [
+    { workspaceId: 'w1', title: 'dsh-vim', path: '/work/dsh-vim', sessionIds: ['a'] },
+  ])
+  seed([{ id: 'a', displayTitle: 'alpha', updatedAt: ago(1) }])
+  tap('f')
+  assert.equal(tap(' '), true, 'space belongs to the window while it is open')
+  const field = searchField()
+  assert.ok(field, 'the window carries a search field')
+  assert.equal(fakeDocument.activeElement, field, 'space moves the caret into the search box')
+  assert.equal(keydown(' ', { target: field }), false, 'inside the box a space is still a space to type')
+})
+
+check('Enter in the search box leaves the field so d / e work again', () => {
+  registry.publish([], [
+    { workspaceId: 'w1', title: 'dsh-vim', path: '/work/dsh-vim', sessionIds: ['a', 'b'] },
+  ])
+  seed([
+    { id: 'a', displayTitle: 'alpha', updatedAt: ago(1) },
+    { id: 'b', displayTitle: 'beta', updatedAt: ago(2) },
+  ])
+  tap('f')
+  tap(' ')
+  const field = searchField()
+  assert.equal(fakeDocument.activeElement, field, 'the search field holds the caret')
+  field.value = 'a'
+  fireOn(field, 'input', { type: 'input' })
+  assert.deepEqual(renderedRowIds(), ['a', 'b'], 'both titles match the query')
+  pressIn(field, 'Enter')
+  assert.equal(fakeDocument.activeElement, body, 'Enter leaves the search field')
+  assert.equal(opened.length, 0, 'and does not open a conversation')
+  assert.equal(fakeWindow.__dshVim.palette().open, true, 'the task window stays open')
+  assert.deepEqual(renderedRowIds(), ['a', 'b'], 'the filtered list stays as it was')
+  tap('d')
+  assert.equal(fakeWindow.__dshVim.palette().index, 1, 'd moves the selection again')
   tap('Escape')
 })
 
-check('the conversation name is dimmed, and the folder in front of it stays dimmer', () => {
+check('the search box clears on Escape without closing the window', () => {
+  registry.publish([], [
+    { workspaceId: 'w1', title: 'dsh-vim', path: '/work/dsh-vim', sessionIds: ['a'] },
+  ])
+  seed([{ id: 'a', displayTitle: 'alpha', updatedAt: ago(1) }])
+  tap('f')
+  tap('/')
+  const field = searchField()
+  field.value = 'zzz'
+  fireOn(field, 'input', { type: 'input' })
+  assert.deepEqual(renderedRowIds(), [])
+  pressIn(field, 'Escape')
+  assert.equal(fakeWindow.__dshVim.palette().open, true, 'the window stays open')
+  assert.deepEqual(renderedRowIds(), ['a'], 'and the query is cleared')
+})
+
+check('search reaches hidden workspaces and hidden conversations', () => {
+  registry.publish([], [
+    { workspaceId: 'w1', title: 'dsh-vim', path: '/work/dsh-vim', sessionIds: ['a', 'b'] },
+    { workspaceId: 'w2', title: 'api-service', path: '/work/api', sessionIds: ['c'] },
+  ])
+  seed([
+    { id: 'a', displayTitle: 'alpha', updatedAt: ago(1) },
+    { id: 'b', displayTitle: 'beta hidden', updatedAt: ago(2) },
+    { id: 'c', displayTitle: 'gamma', updatedAt: ago(3) },
+  ])
+  tap('f')
+  const bRow = rowNodes().find((node) => node.getAttribute('data-session-id') === 'b')
+  fireOn(findRoles(bRow, 'row-hide')[0], 'mousedown', { preventDefault() {}, stopPropagation() {} })
+  tap('c')
+  const w2Row = findRoles(taskWindowHost(), 'config-row').find((node) => node.getAttribute('data-workspace-id') === 'w2')
+  fireOn(findRoles(w2Row, 'config-toggle')[0], 'mousedown', { preventDefault() {}, stopPropagation() {} })
+  tap('Escape')
+  tap('Escape')
+  tap('f')
+  assert.deepEqual(renderedRowIds(), ['a'], 'both the hidden row and the hidden workspace stay off the plain list')
+  tap('/')
+  const field = searchField()
+  field.value = 'beta'
+  fireOn(field, 'input', { type: 'input' })
+  assert.deepEqual(renderedRowIds(), ['b'], 'a hidden conversation is searchable')
+  field.value = 'api-service'
+  fireOn(field, 'input', { type: 'input' })
+  assert.deepEqual(renderedRowIds(), ['c'], 'a hidden workspace is searchable by name')
+  field.value = 'gamma'
+  fireOn(field, 'input', { type: 'input' })
+  assert.deepEqual(renderedRowIds(), ['c'], 'its conversations are searchable by title')
+  pressIn(field, 'Escape')
+  assert.deepEqual(renderedRowIds(), ['a'], 'clearing the query restores the hidden filters')
+  tap('Escape')
+})
+
+check('workspace visibility is configured in the dialog and remembered', () => {
+  registry.publish([], [
+    { workspaceId: 'w1', title: 'dsh-vim', path: '/work/dsh-vim', sessionIds: ['a'] },
+    { workspaceId: 'w2', title: 'api-service', path: '/work/api', sessionIds: ['b'] },
+  ])
+  seed([
+    { id: 'a', displayTitle: 'a', updatedAt: ago(1) },
+    { id: 'b', displayTitle: 'b', updatedAt: ago(2) },
+  ])
+  tap('f')
+  tap('c')
+  const row = findRoles(taskWindowHost(), 'config-row').find((node) => node.getAttribute('data-workspace-id') === 'w2')
+  assert.ok(row, 'each workspace has a configuration row')
+  const toggle = findRoles(row, 'config-toggle')[0]
+  assert.ok(toggle, 'the row carries a show/hide toggle')
+  fireOn(toggle, 'mousedown', { preventDefault() {}, stopPropagation() {} })
+  assert.deepEqual(renderedRowIds(), ['a'], 'the hidden workspace is gone')
+  assert.deepEqual(sectionNames(), ['dsh-vim'], 'its heading goes with it')
+  assert.ok(stored.has('dsh-vim/filter/v1'), 'the filter is remembered for later opens')
+  tap('Escape')
+  assert.equal(fakeWindow.__dshVim.palette().open, true, 'Escape closes the dialog, not the window')
+  tap('Escape')
+  tap('f')
+  assert.deepEqual(renderedRowIds(), ['a'], 'reopening keeps the hidden workspace hidden')
+  tap('c')
+  const again = findRoles(taskWindowHost(), 'config-row').find((node) => node.getAttribute('data-workspace-id') === 'w2')
+  assert.equal(findRoles(again, 'config-toggle')[0].getAttribute('aria-pressed'), 'false', 'the toggle reflects the hidden workspace')
+  const all = findRoles(taskWindowHost(), 'config-select-all')[0]
+  assert.ok(all, 'there is a Select all button')
+  fireOn(all, 'mousedown', { preventDefault() {}, stopPropagation() {} })
+  assert.deepEqual(renderedRowIds(), ['a', 'b'], 'and pressing it restores both')
+  const done = findRoles(taskWindowHost(), 'config-done')[0]
+  assert.ok(done, 'the dialog has a done button')
+  fireOn(done, 'mousedown', { preventDefault() {}, stopPropagation() {} })
+  assert.equal(findRoles(taskWindowHost(), 'palette-config').length, 0, 'Done closes the dialog')
+  tap('Escape')
+})
+
+check('a hidden workspace shows again when a new session arrives, and can be hidden again', () => {
+  const w1 = { workspaceId: 'w1', title: 'dsh-vim', path: '/work/dsh-vim', sessionIds: ['a'] }
+  const w2 = { workspaceId: 'w2', title: 'api-service', path: '/work/api', sessionIds: ['b'] }
+  registry.publish([], [w1, w2])
+  seed([
+    { id: 'a', displayTitle: 'a', updatedAt: ago(1) },
+    { id: 'b', displayTitle: 'b', updatedAt: ago(2) },
+  ])
+  tap('f')
+  tap('c')
+  const row = () => findRoles(taskWindowHost(), 'config-row').find((node) => node.getAttribute('data-workspace-id') === 'w2')
+  fireOn(findRoles(row(), 'config-toggle')[0], 'mousedown', { preventDefault() {}, stopPropagation() {} })
+  assert.deepEqual(renderedRowIds(), ['a'], 'hiding the workspace hides the sessions it held')
+  assert.deepEqual(
+    JSON.parse(stored.get('dsh-vim/filter/v1')),
+    { 'w:w2': ['b'] },
+    'the hide remembers the sessions it covered'
+  )
+  registry.publish([], [w1, { ...w2, sessionIds: ['b', 'c'] }])
+  seed([
+    { id: 'a', displayTitle: 'a', updatedAt: ago(1) },
+    { id: 'b', displayTitle: 'b', updatedAt: ago(2) },
+    { id: 'c', displayTitle: 'c', updatedAt: ago(0.5) },
+  ])
+  assert.deepEqual(renderedRowIds(), ['a', 'b', 'c'], 'a new session brings its hidden workspace back')
+  assert.equal(
+    findRoles(row(), 'config-toggle')[0].getAttribute('aria-pressed'),
+    'true',
+    'and the dialog shows it as shown'
+  )
+  fireOn(findRoles(row(), 'config-toggle')[0], 'mousedown', { preventDefault() {}, stopPropagation() {} })
+  assert.deepEqual(renderedRowIds(), ['a'], 'hiding it again hides the new session too')
+  assert.deepEqual(
+    JSON.parse(stored.get('dsh-vim/filter/v1')),
+    { 'w:w2': ['b', 'c'] },
+    'with a fresh snapshot'
+  )
+  tap('Escape')
+  tap('Escape')
+})
+
+check('the configuration dialog searches workspaces, and Clear/Select all scope to the search', () => {
+  registry.publish([], [
+    { workspaceId: 'w1', title: 'dsh-vim', path: '/work/dsh-vim', sessionIds: ['a'] },
+    { workspaceId: 'w2', title: 'api-service', path: '/work/api', sessionIds: ['b'] },
+    { workspaceId: 'w3', title: 'api-admin', path: '/work/api-admin', sessionIds: ['c'] },
+  ])
+  seed([
+    { id: 'a', displayTitle: 'a', updatedAt: ago(1) },
+    { id: 'b', displayTitle: 'b', updatedAt: ago(2) },
+    { id: 'c', displayTitle: 'c', updatedAt: ago(3) },
+  ])
+  tap('f')
+  tap('c')
+  const search = findRoles(taskWindowHost(), 'config-search')[0]
+  assert.ok(search, 'the configuration dialog carries a search field')
+  search.value = 'api'
+  fireOn(search, 'input', { type: 'input' })
+  assert.deepEqual(
+    findRoles(taskWindowHost(), 'config-row').map((row) => row.getAttribute('data-workspace-id')),
+    ['w2', 'w3'],
+    'only the matching workspaces are listed'
+  )
+  const clear = findRoles(taskWindowHost(), 'config-clear')[0]
+  assert.ok(clear, 'the dialog has a Clear button')
+  fireOn(clear, 'mousedown', { preventDefault() {}, stopPropagation() {} })
+  assert.deepEqual(renderedRowIds(), ['a'], 'Clear hid the matched workspaces only')
+  assert.ok(findRoles(taskWindowHost(), 'config-toggle').every((node) => node.getAttribute('aria-pressed') === 'false'))
+  const selectAll = findRoles(taskWindowHost(), 'config-select-all')[0]
+  fireOn(selectAll, 'mousedown', { preventDefault() {}, stopPropagation() {} })
+  assert.deepEqual(renderedRowIds(), ['a', 'b', 'c'], 'Select all shows the matched workspaces again')
+  search.value = 'nothing matches'
+  fireOn(search, 'input', { type: 'input' })
+  assert.deepEqual(findRoles(taskWindowHost(), 'config-row'), [], 'no match leaves no rows')
+  pressIn(search, 'Escape')
+  assert.equal(fakeWindow.__dshVim.palette().open, true, 'Escape in the search clears it first')
+  assert.equal(findRoles(taskWindowHost(), 'config-row').length, 3, 'and the whole list comes back')
+  tap('Escape')
+  tap('Escape')
+})
+
+check('conversation rows are indented under their workspace heading', () => {
+  registry.publish([], [
+    { workspaceId: 'w1', title: 'dsh-vim', path: '/work/dsh-vim', sessionIds: ['a'] },
+  ])
+  seed([{ id: 'a', displayTitle: 'a', updatedAt: ago(1) }])
+  const previousCreateElementNS = fakeDocument.createElementNS
+  fakeDocument.createElementNS = (_namespace, tag) => el({ tag: String(tag) })
+  try {
+    tap('f')
+    const header = listNodes()[0]
+    const row = rowNodes()[0]
+    assert.equal(header.style.padding, '15px 10px 7px', 'the heading sets its own left edge')
+    assert.equal(row.style.padding, '0 8px 0 12px', 'the conversation row keeps the list gutter')
+    const folder = header.children[0].children.find((node) => node.getAttribute('data-role') === 'section-folder')
+    assert.ok(folder, 'the workspace heading leads with a folder icon')
+    assert.notEqual(folder.textContent, '📁', 'the folder icon is monochrome, not a coloured emoji')
+    const svg = folder.children[0]
+    assert.equal(svg.getAttribute('width'), '16', 'the icon uses the sidebar\'s 16px size')
+    assert.equal(svg.getAttribute('height'), '16')
+    assert.equal(svg.getAttribute('stroke-width'), '1', 'and the sidebar artwork\'s 1px stroke')
+    const paths = svg.children.filter((node) => node.tagName === 'path')
+    assert.equal(paths.length, 2, 'the sidebar folder icon has the outline and its fold line')
+    assert.equal(paths[0].getAttribute('vector-effect'), 'non-scaling-stroke', 'the stroke stays 1px at any zoom')
+    assert.equal(paths[0].getAttribute('d'), 'M1.50439 3.11059C1.50439 2.55831 1.95211 2.1106 2.50439 2.1106H5.43389C5.67773 2.1106 5.91318 2.19969 6.09593 2.36113L7.71649 3.79265C7.89924 3.95409 8.1347 4.04319 8.3785 4.04319H13.4958C14.0481 4.04319 14.4958 4.4909 14.4958 5.04319V12.8894C14.4958 13.4417 14.0481 13.8894 13.4958 13.8894H2.50439C1.95211 13.8894 1.50439 13.4417 1.50439 12.8894V4.04319V3.11059Z', 'and carries the sidebar\'s own outline geometry')
+    tap('Escape')
+  } finally {
+    fakeDocument.createElementNS = previousCreateElementNS
+  }
+})
+
+check('the ungrouped bucket can be hidden from the configuration dialog', () => {
+  registry.publish([], [
+    { workspaceId: 'w1', title: 'dsh-vim', path: '/work/dsh-vim', sessionIds: ['a'] },
+  ])
+  seed([
+    { id: 'a', displayTitle: 'in a workspace', updatedAt: ago(1) },
+    { id: 'loose', displayTitle: 'loose one', updatedAt: ago(2) },
+  ])
+  tap('f')
+  assert.deepEqual(sectionNames(), ['dsh-vim', expectedLabel('groupUngrouped')], 'the ungrouped bucket has a heading')
+  tap('c')
+  const rows = findRoles(taskWindowHost(), 'config-row')
+  const loose = rows.find((row) => row.getAttribute('data-workspace-id') === '')
+  assert.ok(loose, 'the ungrouped bucket has its own configuration row')
+  assert.equal(findRoles(loose, 'config-up').length, 0, 'it carries no move buttons')
+  assert.equal(findRoles(loose, 'config-down').length, 0)
+  const toggle = findRoles(loose, 'config-toggle')[0]
+  fireOn(toggle, 'mousedown', { preventDefault() {}, stopPropagation() {} })
+  assert.deepEqual(renderedRowIds(), ['a'], 'unchecking it hides the ungrouped conversations')
+  assert.deepEqual(sectionNames(), ['dsh-vim'], 'and their heading goes away')
+  tap('Escape')
+  tap('Escape')
+})
+
+checkAsync('dragging a configuration row moves it straight to the drop spot', async () => {
+  registry.publish([], [
+    { workspaceId: 'w1', title: 'first', path: '/work/first', sessionIds: ['a'] },
+    { workspaceId: 'w2', title: 'second', path: '/work/second', sessionIds: ['b'] },
+    { workspaceId: 'w3', title: 'third', path: '/work/third', sessionIds: ['c'] },
+  ])
+  seed([
+    { id: 'a', displayTitle: 'a', updatedAt: ago(1) },
+    { id: 'b', displayTitle: 'b', updatedAt: ago(2) },
+    { id: 'c', displayTitle: 'c', updatedAt: ago(3) },
+  ])
+  tap('f')
+  tap('c')
+  const rows = findRoles(taskWindowHost(), 'config-row')
+  assert.equal(rows.length, 3)
+  rows[0].__rect = { top: 0, height: 32 }
+  rows[1].__rect = { top: 32, height: 32 }
+  rows[2].__rect = { top: 64, height: 32 }
+  fireOn(rows[0], 'dragstart', { dataTransfer: { setData() {}, effectAllowed: '' } })
+  fireOn(rows[2], 'dragover', {
+    clientY: 90,
+    preventDefault() {},
+    dataTransfer: { dropEffect: '' },
+  })
+  assert.equal(rows[2].getAttribute('data-drop'), 'after', 'the drop line shows below the last row')
+  fireOn(rows[2], 'drop', {
+    clientY: 90,
+    preventDefault() {},
+    stopPropagation() {},
+  })
+  await flush()
+  assert.deepEqual(
+    registry.getSnapshot().items.map((item) => item.workspaceId),
+    ['w2', 'w3', 'w1'],
+    'one drag moves the workspace straight to the end'
+  )
+  assert.deepEqual(renderedRowIds(), ['b', 'c', 'a'], 'and the list follows')
+  assert.deepEqual(
+    findRoles(taskWindowHost(), 'config-row').map((row) => row.getAttribute('data-workspace-id')),
+    ['w2', 'w3', 'w1'],
+    'the dialog redraws in the dropped order'
+  )
+  tap('Escape')
+  tap('Escape')
+})
+
+check('the configuration dialog carries no separate sync button', () => {
+  registry.publish([], [
+    { workspaceId: 'w1', title: 'first', path: '/work/first', sessionIds: ['a'] },
+    { workspaceId: 'w2', title: 'second', path: '/work/second', sessionIds: ['b'] },
+  ])
+  seed([
+    { id: 'a', displayTitle: 'a', updatedAt: ago(1) },
+    { id: 'b', displayTitle: 'b', updatedAt: ago(2) },
+  ])
+  tap('f')
+  tap('c')
+  assert.equal(findRoles(taskWindowHost(), 'config-sync').length, 0, 'drag and the arrows sync straight away')
+  tap('Escape')
+  tap('Escape')
+})
+
+checkAsync('a row action archives that conversation through the host', async () => {
+  registry.publish([], [
+    { workspaceId: 'w1', title: 'dsh-vim', path: '/work/dsh-vim', sessionIds: ['a', 'b'] },
+  ])
+  seed([
+    { id: 'a', displayTitle: 'a', updatedAt: ago(1) },
+    { id: 'b', displayTitle: 'b', updatedAt: ago(2) },
+  ])
+  tap('f')
+  opened.length = 0
+  const row = rowNodes().find((node) => node.getAttribute('data-session-id') === 'b')
+  const button = findRoles(row, 'row-archive')[0]
+  assert.ok(button, 'each row offers an archive button')
+  fireOn(button, 'mousedown', { preventDefault() {}, stopPropagation() {} })
+  await flush()
+  assert.deepEqual(archives.calls.map((call) => call.sessionId), ['b'], 'the host archives that row')
+  assert.deepEqual(opened, [], 'the press does not open the conversation')
+  assert.ok(!renderedRowIds().includes('b'), 'the archived row leaves the list')
+  tap('Escape')
+})
+
+check('the hide button removes a conversation until it shows new activity', () => {
+  registry.publish([], [
+    { workspaceId: 'w1', title: 'dsh-vim', path: '/work/dsh-vim', sessionIds: ['a', 'b'] },
+  ])
+  seed([
+    { id: 'a', displayTitle: 'a', updatedAt: ago(1) },
+    { id: 'b', displayTitle: 'b', updatedAt: ago(2) },
+  ])
+  tap('f')
+  const row = rowNodes().find((node) => node.getAttribute('data-session-id') === 'b')
+  const button = findRoles(row, 'row-hide')[0]
+  assert.ok(button, 'each row offers a hide button')
+  fireOn(button, 'mousedown', { preventDefault() {}, stopPropagation() {} })
+  assert.deepEqual(renderedRowIds(), ['a'], 'the hidden row leaves the list')
+  assert.ok(stored.has('dsh-vim/f-visibility/v1'), 'the hide is remembered in the visibility store')
+  tap('Escape')
+  tap('f')
+  assert.deepEqual(renderedRowIds(), ['a'], 'reopening keeps it hidden')
+  tap('Escape')
+  seed([
+    { id: 'a', displayTitle: 'a', updatedAt: ago(1) },
+    { id: 'b', displayTitle: 'b', updatedAt: Date.now() },
+  ])
+  tap('f')
+  assert.deepEqual(renderedRowIds(), ['a', 'b'], 'new activity brings it back')
+  tap('Escape')
+})
+
+check('opening a conversation from F scrolls its sidebar row into view', () => {
+  registry.publish([], [
+    { workspaceId: 'w1', title: 'dsh-vim', path: '/work/dsh-vim', sessionIds: ['a'] },
+  ])
+  seed([{ id: 'a', displayTitle: 'a', updatedAt: ago(1) }])
+  let revealed = 0
+  const row = el({ tag: 'DIV' })
+  row.setAttribute('data-row-key', 'session:a')
+  row.scrollIntoView = () => { revealed++ }
+  sidebar.appendChild(row)
+  try {
+    opened.length = 0
+    tap('f')
+    tap('Enter')
+    assert.deepEqual(opened, ['a'], 'the conversation is opened')
+    assert.equal(revealed, 1, 'and the sidebar row is revealed')
+  } finally {
+    sidebar.removeChild(row)
+  }
+})
+
+check('opening a conversation waits for its sidebar row and opens a folded workspace', () => {
+  registry.publish([], [
+    { workspaceId: 'w1', title: 'dsh-vim', path: '/work/dsh-vim', sessionIds: ['a'] },
+  ])
+  seed([{ id: 'a', displayTitle: 'a', updatedAt: ago(1) }])
+  let revealed = 0
+  const workspaceRow = el({ tag: 'DIV' })
+  workspaceRow.setAttribute('data-row-key', 'workspace:w1')
+  workspaceRow.setAttribute('aria-expanded', 'false')
+  const sessionRow = el({ tag: 'DIV' })
+  sessionRow.setAttribute('data-row-key', 'session:a')
+  sessionRow.scrollIntoView = () => { revealed++ }
+  workspaceRow.click = () => {
+    workspaceRow.setAttribute('aria-expanded', 'true')
+    sidebar.appendChild(sessionRow)
+  }
+  sidebar.appendChild(workspaceRow)
+  try {
+    opened.length = 0
+    tap('f')
+    tap('Enter')
+    assert.deepEqual(opened, ['a'], 'the conversation is opened')
+    assert.equal(revealed, 0, 'the folded workspace has not rendered the row yet')
+    clock.advance(64)
+    assert.equal(workspaceRow.getAttribute('aria-expanded'), 'true', 'the folded workspace opens')
+    assert.equal(revealed, 1, 'and the rendered row is scrolled into view')
+  } finally {
+    if (sessionRow.parentNode) sidebar.removeChild(sessionRow)
+    sidebar.removeChild(workspaceRow)
+  }
+})
+
+check('opening a conversation expands a sidebar session overflow to reach its row', () => {
+  registry.publish([], [
+    { workspaceId: 'w1', title: 'dsh-vim', path: '/work/dsh-vim', sessionIds: ['a'] },
+  ])
+  seed([{ id: 'a', displayTitle: 'a', updatedAt: ago(1) }])
+  let revealed = 0
+  const workspaceRow = el({ tag: 'DIV' })
+  workspaceRow.setAttribute('data-row-key', 'workspace:w1')
+  workspaceRow.setAttribute('aria-expanded', 'true')
+  const overflow = el({ tag: 'BUTTON' })
+  overflow.setAttribute('data-row-key', 'overflow:w1')
+  overflow.setAttribute('aria-expanded', 'false')
+  const sessionRow = el({ tag: 'DIV' })
+  sessionRow.setAttribute('data-row-key', 'session:a')
+  sessionRow.scrollIntoView = () => { revealed++ }
+  overflow.click = () => {
+    overflow.setAttribute('aria-expanded', 'true')
+    sidebar.appendChild(sessionRow)
+  }
+  sidebar.appendChild(workspaceRow)
+  sidebar.appendChild(overflow)
+  try {
+    opened.length = 0
+    tap('f')
+    tap('Enter')
+    assert.equal(revealed, 0, 'the session is still hidden behind the overflow button')
+    clock.advance(64)
+    assert.equal(overflow.getAttribute('aria-expanded'), 'true', 'the overflow expands')
+    assert.equal(revealed, 1, 'and the revealed row is scrolled into view')
+  } finally {
+    if (sessionRow.parentNode) sidebar.removeChild(sessionRow)
+    sidebar.removeChild(overflow)
+    sidebar.removeChild(workspaceRow)
+  }
+})
+
+checkAsync('the new key starts a conversation in the selected workspace', async () => {
+  registry.publish([], [
+    { workspaceId: 'w1', title: 'dsh-vim', path: '/work/dsh-vim', sessionIds: ['a'] },
+    { workspaceId: 'w2', title: 'api-service', path: '/work/api', sessionIds: ['b'] },
+  ])
+  seed([
+    { id: 'a', displayTitle: 'a', updatedAt: ago(1) },
+    { id: 'b', displayTitle: 'b', updatedAt: ago(2) },
+  ])
+  newSessions.results.push('created')
+  tap('f')
+  tap('d')
+  tap('n')
+  await flush()
+  assert.deepEqual(newSessions.calls, [{ workspaceId: 'w2' }], 'the host creates it under the selected row’s workspace')
+  assert.deepEqual(opened, ['created'], 'and the new conversation is opened')
+})
+
+checkAsync('a conversation started from the task window takes the remembered model and level', async () => {
+  registry.publish([], [
+    { workspaceId: 'w1', title: 'dsh-vim', path: '/work/dsh-vim', sessionIds: ['a'] },
+  ])
+  seed([{ id: 'a', displayTitle: 'a', updatedAt: ago(1) }])
+  MODEL.offer(CATALOG)
+  MODEL.publish({ provider: 'deepseek', model: 'deepseek-chat' })
+  fakeWindow.__dshVim.update({
+    newSessionModel: { provider: 'deepseek', model: 'deepseek-reasoner', reasoningEffort: 'high' },
+  })
+  newSessions.results.push('fresh')
+  opened.length = 0
+  tap('f')
+  tap('n')
+  await flush()
+  assert.deepEqual(
+    MODEL.calls,
+    [{ provider: 'deepseek', model: 'deepseek-reasoner', reasoningEffort: 'high' }],
+    'the new conversation is put on the remembered model and level'
+  )
+  assert.deepEqual(opened, ['fresh'], 'and then opened')
+})
+
+checkAsync('a workspace heading plus starts a conversation in that workspace', async () => {
+  registry.publish([], [
+    { workspaceId: 'w1', title: 'dsh-vim', path: '/work/dsh-vim', sessionIds: ['a'] },
+    { workspaceId: 'w2', title: 'api-service', path: '/work/api', sessionIds: ['b'] },
+  ])
+  seed([
+    { id: 'a', displayTitle: 'a', updatedAt: ago(1) },
+    { id: 'b', displayTitle: 'b', updatedAt: ago(2) },
+  ])
+  newSessions.results.push('created')
+  opened.length = 0
+  tap('f')
+  const buttons = findRoles(taskWindowHost(), 'workspace-new-session')
+  assert.equal(buttons.length, 2, 'every workspace heading carries a plus')
+  const add = buttons.find((node) => node.getAttribute('data-workspace-id') === 'w2')
+  assert.ok(add, 'the plus knows which workspace it belongs to')
+  fireOn(add, 'mousedown', { preventDefault() {}, stopPropagation() {} })
+  await flush()
+  assert.deepEqual(newSessions.calls, [{ workspaceId: 'w2' }], 'the host creates it in that workspace, not the selected row’s')
+  assert.deepEqual(opened, ['created'], 'and the new conversation is opened')
+})
+
+/** Open the implement window with `i` and choose one workspace row by its label. */
+function pickImplementWorkspace(label) {
+  if (!findRoles(body, 'implement')[0]) tap('i')
+  const overlay = findRoles(body, 'implement')[0]
+  assert.ok(overlay, 'the implement window opens from the page')
+  const row = findRoles(overlay, 'implement-workspace').find((node) => node.getAttribute('aria-label') === label)
+  assert.ok(row, 'the rail offers ' + label)
+  fireOn(row, 'mousedown', { preventDefault() {}, stopPropagation() {} })
+  return findRoles(body, 'requirements')[0]
+}
+
+checkAsync('the implement window records needs and starts a conversation for the ticked ones', async () => {
+  registry.publish([], [
+    { workspaceId: 'w1', title: 'dsh-vim', path: '/work/dsh-vim', sessionIds: ['a'] },
+    { workspaceId: 'w2', title: 'api-service', path: '/work/api', sessionIds: ['b'] },
+  ])
+  seed([
+    { id: 'a', displayTitle: 'a', updatedAt: ago(1) },
+    { id: 'b', displayTitle: 'b', updatedAt: ago(2) },
+  ])
+  newSessions.results.push('made')
+  opened.length = 0
+  const popup = pickImplementWorkspace('api-service')
+  assert.ok(popup, 'choosing a workspace opens its needs')
+  const input = findRoles(popup, 'requirement-input')[0]
+  input.value = '在 F 弹窗里按空格聚焦搜索框'
+  fireOn(input, 'keydown', { key: 'Enter', preventDefault() {}, stopPropagation() {} })
+  const rows = () => findRoles(popup, 'requirement-row')
+  assert.equal(rows().length, 1, 'the point is recorded')
+  input.value = '自定义标签'
+  fireOn(input, 'keydown', { key: 'Enter', preventDefault() {}, stopPropagation() {} })
+  assert.equal(rows().length, 2, 'a second point is appended')
+  assert.deepEqual(
+    rows().map((row) => findRoles(row, 'requirement-text')[0].textContent),
+    ['在 F 弹窗里按空格聚焦搜索框', '自定义标签'],
+    'the list keeps the order the points were written in'
+  )
+  fireOn(rows()[0], 'click', { preventDefault() {}, stopPropagation() {} })
+  assert.equal(
+    findRoles(rows()[0], 'requirement-check')[0].getAttribute('aria-checked'),
+    'true',
+    'a press ticks the point'
+  )
+  fireOn(rows()[1], 'click', { preventDefault() {}, stopPropagation() {} })
+  assert.equal(
+    findRoles(rows()[1], 'requirement-check')[0].getAttribute('aria-checked'),
+    'true',
+    'a second press ticks the second point too'
+  )
+  fireOn(findRoles(popup, 'requirement-start')[0], 'mousedown', { preventDefault() {}, stopPropagation() {} })
+  await flush()
+  assert.deepEqual(newSessions.calls, [{ workspaceId: 'w2' }], 'the conversation is made in the needs workspace')
+  assert.deepEqual(opened, ['made'], 'and opened for the work')
+  assert.deepEqual(
+    handoffQueues().made,
+    ['在 F 弹窗里按空格聚焦搜索框\n自定义标签'],
+    'each ticked point goes into the draft on its own line'
+  )
+  assert.equal(
+    renames.calls.find((call) => call.id === 'made').title,
+    '在 F 弹窗里按空格聚焦搜索框',
+    'the conversation is named after the first ticked point'
+  )
+  const left = JSON.parse(fakeStorage.getItem('dsh-vim/requirements/v1'))
+  assert.deepEqual(
+    left.workspaces.w2.map((item) => item.text),
+    ['在 F 弹窗里按空格聚焦搜索框', '自定义标签'],
+    'every point stays in the list after the conversation is made'
+  )
+  assert.equal(left.workspaces.w2[0].done, true, 'the ticked point is marked done')
+  assert.equal(left.workspaces.w2[0].sessionId, 'made', 'and remembers the conversation it started')
+  assert.equal(left.workspaces.w2[1].done, true, 'the second ticked point is marked done too')
+  assert.equal(left.workspaces.w2[1].sessionId, 'made', 'and points at the same conversation')
+  assert.equal(findRoles(body, 'requirements').length, 0, 'the popup goes away when the conversation opens')
+})
+
+checkAsync('a requirements draft waits for the new conversation\'s box instead of the one still on screen', async () => {
+  registry.publish([], [
+    { workspaceId: 'w2', title: 'api-service', path: '/work/api', sessionIds: ['old'] },
+  ])
+  seed([
+    { id: 'old', displayTitle: 'old', updatedAt: ago(1) },
+    { id: 'fresh', displayTitle: 'fresh', updatedAt: ago(2), retainedBy: { mainView: 1 } },
+  ])
+  const stale = el({ tag: 'DIV', parent: body })
+  stale.setAttribute('data-conversation-content', '')
+  stale.setAttribute('data-conversation-session', 'old')
+  const previousParentElement = editor.parentElement
+  const previousParentNode = editor.parentNode
+  editor.parentElement = stale
+  editor.parentNode = stale
+  newSessions.results.push('fresh')
+  const typed = recordTyping()
+  try {
+    const popup = pickImplementWorkspace('api-service')
+    const input = findRoles(popup, 'requirement-input')[0]
+    input.value = '先写测试'
+    fireOn(input, 'keydown', { key: 'Enter', preventDefault() {}, stopPropagation() {} })
+    fireOn(findRoles(body, 'requirement-row')[0], 'click', { preventDefault() {}, stopPropagation() {} })
+    fireOn(findRoles(popup, 'requirement-start')[0], 'mousedown', { preventDefault() {}, stopPropagation() {} })
+    await flush()
+    assert.equal(typed.commands.length, 0, 'the draft does not land in the old conversation\'s box')
+    assert.deepEqual(handoffQueues().fresh, ['先写测试'], 'it stays queued for the new conversation')
+    stale.setAttribute('data-conversation-session', 'fresh')
+    clock.advance(60)
+    await flush()
+    assert.equal(typed.text(), '先写测试', 'and lands once the new conversation\'s box is on screen')
+    assert.equal(handoffQueues().fresh, undefined, 'leaving nothing waiting behind it')
+  } finally {
+    editor.parentElement = previousParentElement
+    editor.parentNode = previousParentNode
+    fakeDocument.execCommand = undefined
+    tap('Escape')
+  }
+})
+
+check('a done requirement stays in the list, struck through, with a button back to its conversation', () => {
+  registry.publish([], [
+    { workspaceId: 'w1', title: 'dsh-vim', path: '/work/dsh-vim', sessionIds: ['a'] },
+  ])
+  seed([{ id: 'a', displayTitle: 'one', updatedAt: ago(1) }])
+  fakeStorage.setItem('dsh-vim/requirements/v1', JSON.stringify({
+    v: 1,
+    workspaces: {
+      w1: [
+        { id: 'r1', text: '已完成的需求', done: true, sessionId: 'a' },
+        { id: 'r2', text: '还开着的需求' },
+      ],
+    },
+  }))
+  pickImplementWorkspace('dsh-vim')
+  const popup = () => findRoles(body, 'requirements')[0]
+  const rows = () => findRoles(popup(), 'requirement-row')
+  assert.equal(rows().length, 2, 'both points stay in the list')
+  const sections = findRoles(popup(), 'requirement-section').map((node) => node.textContent)
+  assert.deepEqual(
+    sections,
+    [expectedLabel('requirementsPending'), expectedLabel('requirementsDoneSection')],
+    'open and finished points sit in their own groups'
+  )
+  const byId = (id) => rows().find((row) => row.getAttribute('data-requirement-id') === id)
+  const doneRow = () => byId('r1')
+  const openRow = () => byId('r2')
+  assert.equal(doneRow().getAttribute('data-done'), 'true', 'the done point marks its row')
+  const doneText = findRoles(doneRow(), 'requirement-text')[0]
+  assert.equal(doneText.style.textDecoration, 'line-through', 'its text is struck through')
+  assert.equal(doneText.style.display, '-webkit-box', 'its text is clamped')
+  assert.equal(doneText.style.WebkitBoxOrient, 'vertical', 'to a vertical line box')
+  assert.equal(doneText.style.WebkitLineClamp, '2', 'of at most two lines')
+  assert.equal(doneText.style.overflow, 'hidden', 'with anything past them hidden')
+  assert.equal(doneText.style.maxHeight, '3em', 'and two lines is the fallback cap')
+  assert.equal(doneText.getAttribute('title'), '已完成的需求', 'the hover title keeps the full text')
+  assert.equal(openRow().getAttribute('data-done'), null, 'the open point is not struck through')
+  assert.equal(
+    findRoles(openRow(), 'requirement-text')[0].style.WebkitLineClamp,
+    undefined,
+    'an open point is shown in full'
+  )
+  assert.equal(findRoles(doneRow(), 'requirement-check').length, 0, 'a finished point is not a checkbox')
+  fireOn(doneRow(), 'mousedown', { preventDefault() {}, stopPropagation() {} })
+  assert.equal(
+    findRoles(popup(), 'requirement-start')[0].textContent,
+    expectedLabel('requirementsStart'),
+    'a press on a done point does not tick it for another conversation'
+  )
+  const jump = findRoles(doneRow(), 'requirement-jump')[0]
+  assert.ok(jump, 'the done point carries a button back to its conversation')
+  opened.length = 0
+  fireOn(jump, 'mousedown', { preventDefault() {}, stopPropagation() {} })
+  assert.deepEqual(opened, ['a'], 'pressing it opens that conversation')
+  assert.equal(findRoles(body, 'requirements').length, 0, 'and puts the popup away')
+})
+
+check('a finished point can be reopened and a removed point can be undone', () => {
+  registry.publish([], [
+    { workspaceId: 'w1', title: 'dsh-vim', path: '/work/dsh-vim', sessionIds: ['a'] },
+  ])
+  seed([{ id: 'a', displayTitle: 'one', updatedAt: ago(1) }])
+  fakeStorage.setItem('dsh-vim/requirements/v1', JSON.stringify({
+    v: 1,
+    workspaces: {
+      w1: [
+        { id: 'r1', text: '已完成的需求', done: true, sessionId: 'a' },
+        { id: 'r2', text: '还开着的需求' },
+      ],
+    },
+  }))
+  pickImplementWorkspace('dsh-vim')
+  const popup = () => findRoles(body, 'requirements')[0]
+  const rows = () => findRoles(popup(), 'requirement-row')
+  const byId = (id) => rows().find((row) => row.getAttribute('data-requirement-id') === id)
+  const storedItems = () => JSON.parse(fakeStorage.getItem('dsh-vim/requirements/v1')).workspaces.w1
+
+  fireOn(findRoles(byId('r1'), 'requirement-reopen')[0], 'mousedown', { preventDefault() {}, stopPropagation() {} })
+  assert.equal(byId('r1').getAttribute('data-done'), null, 'the finished point is open again')
+  assert.ok(findRoles(byId('r1'), 'requirement-check')[0], 'and becomes a real checkbox')
+  assert.equal(storedItems().find((item) => item.id === 'r1').done, undefined, 'the done mark is cleared in storage')
+  const reopenSections = findRoles(popup(), 'requirement-section').map((node) => node.textContent)
+  assert.deepEqual(reopenSections, [expectedLabel('requirementsPending')], 'only the open group is left')
+
+  fireOn(findRoles(byId('r2'), 'requirement-delete')[0], 'mousedown', { preventDefault() {}, stopPropagation() {} })
+  assert.equal(rows().length, 1, 'the delete drops the row')
+  assert.ok(findRoles(popup(), 'requirement-undo')[0].style.display !== 'none', 'and the footer offers an undo')
+  fireOn(findRoles(popup(), 'requirement-undo')[0], 'mousedown', { preventDefault() {}, stopPropagation() {} })
+  assert.deepEqual(
+    rows().map((row) => findRoles(row, 'requirement-text')[0].textContent),
+    ['已完成的需求', '还开着的需求'],
+    'undo puts the point back where it stood'
+  )
+  assert.deepEqual(storedItems().map((item) => item.id), ['r1', 'r2'], 'and storage follows the original order')
+  assert.equal(findRoles(popup(), 'requirement-undo')[0].style.display, 'none', 'the undo offer is spent')
+  tap('Escape', { target: body })
+  assert.equal(findRoles(body, 'implement').length, 0, 'Escape puts the implement window away')
+})
+
+check('the needs list moves and acts from the keyboard', () => {
+  registry.publish([], [
+    { workspaceId: 'w1', title: 'dsh-vim', path: '/work/dsh-vim', sessionIds: ['a'] },
+  ])
+  seed([{ id: 'a', displayTitle: 'one', updatedAt: ago(1) }])
+  fakeStorage.setItem('dsh-vim/requirements/v1', JSON.stringify({
+    v: 1,
+    workspaces: {
+      w1: [
+        { id: 'r1', text: '第一条', done: false, sessionId: '' },
+        { id: 'r2', text: '第二条' },
+      ],
+    },
+  }))
+  pickImplementWorkspace('dsh-vim')
+  const popup = () => findRoles(body, 'requirements')[0]
+  const rows = () => findRoles(popup(), 'requirement-row')
+  const storedItems = () => JSON.parse(fakeStorage.getItem('dsh-vim/requirements/v1')).workspaces.w1
+
+  tap('f', { target: body })
+  assert.equal(rows()[0].getAttribute('data-active'), 'true', 'f moves right into the list and lands on the first point')
+  tap(' ', { target: body })
+  assert.equal(findRoles(rows()[0], 'requirement-check')[0].getAttribute('aria-checked'), 'true', 'Space ticks it')
+  tap('d', { target: body })
+  assert.equal(rows()[1].getAttribute('data-active'), 'true', 'd moves down to the next point')
+  tap(' ', { target: body })
+  assert.equal(findRoles(rows()[1], 'requirement-check')[0].getAttribute('aria-checked'), 'true', 'Space ticks the second point')
+  assert.equal(findRoles(popup(), 'requirement-start')[0].textContent, expectedLabel('requirementsStart') + ' · 2', 'both ticks count')
+  tap('Delete', { target: body })
+  assert.deepEqual(storedItems().map((item) => item.text), ['第一条'], 'Delete removes the point under the cursor')
+  assert.ok(findRoles(popup(), 'requirement-undo')[0].style.display !== 'none', 'and leaves an undo')
+  fireOn(findRoles(popup(), 'requirement-undo')[0], 'mousedown', { preventDefault() {}, stopPropagation() {} })
+  assert.deepEqual(storedItems().map((item) => item.text), ['第一条', '第二条'], 'undo brings it back')
+  tap('Escape', { target: body })
+  assert.equal(findRoles(body, 'implement').length, 0, 'Escape closes the window')
+})
+
+check('the implement window owns the keyboard while it is up', () => {
+  registry.publish([], [
+    { workspaceId: 'w1', title: 'dsh-vim', path: '/work/dsh-vim', sessionIds: ['a', 'b'] },
+  ])
+  seed([
+    { id: 'a', displayTitle: 'one', updatedAt: ago(1) },
+    { id: 'b', displayTitle: 'two', updatedAt: ago(2) },
+  ])
+  tap('i')
+  assert.ok(findRoles(body, 'implement')[0], 'the implement window opens')
+  assert.ok(findRoles(body, 'requirements')[0], 'with its needs pane on the same screen')
+  const before = fakeWindow.__dshVim.palette().index
+  tap('e', { target: body })
+  assert.equal(fakeWindow.__dshVim.palette().index, before, 'a stray move key does not reach the task window')
+  assert.equal(fakeWindow.__dshVim.palette().open, false, 'and never opens it')
+  assert.ok(findRoles(body, 'implement')[0], 'the window stays up')
+  const row = findRoles(body, 'implement-workspace')[0]
+  fireOn(row, 'mousedown', { preventDefault() {}, stopPropagation() {} })
+  assert.equal(findRoles(body, 'implement').length, 1, 'choosing a workspace keeps the same window')
+  assert.ok(findRoles(body, 'requirements')[0], 'and swaps the needs pane in place')
+  tap('e', { target: body })
+  assert.ok(findRoles(body, 'requirements')[0], 'a stray move key does not reach the picker or the page')
+  tap('Escape', { target: body })
+  assert.equal(findRoles(body, 'implement').length, 0, 'Escape closes the implement window')
+  assert.equal(findRoles(body, 'requirements').length, 0, 'and its needs pane with it')
+  assert.equal(fakeWindow.__dshVim.palette().open, false, 'and the task window stayed closed')
+})
+
+check('the needs input keeps its width and grows downward with what is typed', () => {
+  registry.publish([], [
+    { workspaceId: 'w1', title: 'dsh-vim', path: '/work/dsh-vim', sessionIds: ['a'] },
+  ])
+  seed([{ id: 'a', displayTitle: 'one', updatedAt: ago(1) }])
+  pickImplementWorkspace('dsh-vim')
+  const input = findRoles(body, 'requirement-input')[0]
+  assert.equal(input.tagName, 'TEXTAREA', 'the field is a multi-line textarea')
+  assert.equal(input.getAttribute('rows'), '1', 'it starts one line tall')
+  const firstHeight = parseFloat(input.style.height)
+  assert.equal(firstHeight, 34, 'one line plus padding and both borders fits the text')
+  input.value = '一'.repeat(80)
+  fireOn(input, 'input', {})
+  assert.ok(Number(input.getAttribute('rows')) > 1, 'typing past a line grows it downward')
+  assert.ok(parseFloat(input.style.height) > firstHeight, 'the height follows the rows')
+  input.value = '第一行\n第二行\n第三行'
+  fireOn(input, 'input', {})
+  assert.equal(input.getAttribute('rows'), '3', 'explicit lines count one row each')
+  input.value = '一条需求'
+  fireOn(input, 'input', {})
+  assert.equal(input.getAttribute('rows'), '1', 'deleting text shrinks it back')
+  input.scrollHeight = 120
+  input.value = '按实际排版量高'
+  fireOn(input, 'input', {})
+  assert.equal(parseFloat(input.style.height), 122, 'a laid-out field follows its measured content height plus borders')
+  input.scrollHeight = 400
+  fireOn(input, 'input', {})
+  assert.equal(parseFloat(input.style.height), 174, 'past the cap it stops growing')
+  assert.equal(input.style.overflowY, 'auto', 'and starts scrolling')
+  input.scrollHeight = 0
+  input.value = ''
+  fireOn(input, 'input', {})
+  input.value = '一条需求'
+  fireOn(input, 'input', {})
+  fireOn(input, 'keydown', { key: 'Enter', preventDefault() {}, stopPropagation() {} })
+  assert.equal(findRoles(body, 'requirement-row').length, 1, 'Enter still adds the point')
+  assert.equal(input.value, '', 'the field clears after adding')
+  assert.equal(input.getAttribute('rows'), '1', 'and returns to one line')
+  tap('Escape', { target: body })
+})
+
+check('the needs stage keeps one size while its contents grow and shrink', () => {
+  registry.publish([], [
+    { workspaceId: 'w1', title: 'dsh-vim', path: '/work/dsh-vim', sessionIds: ['a'] },
+  ])
+  seed([{ id: 'a', displayTitle: 'one', updatedAt: ago(1) }])
+  pickImplementWorkspace('dsh-vim')
+  const panel = findRoles(body, 'implement')[0].children[0]
+  assert.equal(panel.style.width, 'min(760px, 94vw)', 'the popup opens at its fixed width')
+  assert.equal(panel.style.height, 'min(600px, 82vh)', 'and its fixed height')
+  const input = findRoles(body, 'requirement-input')[0]
+  input.value = '一'.repeat(80)
+  fireOn(input, 'input', {})
+  assert.ok(Number(input.getAttribute('rows')) > 1, 'typing makes the field taller')
+  assert.equal(panel.style.height, 'min(600px, 82vh)', 'without changing the popup')
+  input.value = '一条需求'
+  fireOn(input, 'keydown', { key: 'Enter', preventDefault() {}, stopPropagation() {} })
+  input.value = '第二条需求'
+  fireOn(input, 'keydown', { key: 'Enter', preventDefault() {}, stopPropagation() {} })
+  assert.equal(findRoles(body, 'requirement-row').length, 2, 'adding points grows the list')
+  assert.equal(panel.style.height, 'min(600px, 82vh)', 'without changing the popup')
+  fireOn(findRoles(body, 'requirement-delete')[0], 'mousedown', { preventDefault() {}, stopPropagation() {} })
+  assert.equal(findRoles(body, 'requirement-row').length, 1, 'deleting one shrinks the list')
+  assert.equal(panel.style.height, 'min(600px, 82vh)', 'and the popup still keeps its shape')
+  tap('Escape', { target: body })
+})
+
+check('needs can be edited and deleted in place', () => {
+  registry.publish([], [
+    { workspaceId: 'w1', title: 'dsh-vim', path: '/work/dsh-vim', sessionIds: ['a'] },
+  ])
+  seed([{ id: 'a', displayTitle: 'one', updatedAt: ago(1) }])
+  pickImplementWorkspace('dsh-vim')
+  const input = findRoles(body, 'requirement-input')[0]
+  input.value = '第一条'
+  fireOn(input, 'keydown', { key: 'Enter', preventDefault() {}, stopPropagation() {} })
+  input.value = '第二条'
+  fireOn(input, 'keydown', { key: 'Enter', preventDefault() {}, stopPropagation() {} })
+  const popup = () => findRoles(body, 'requirements')[0]
+  const rows = () => findRoles(popup(), 'requirement-row')
+  const texts = () => rows().map((row) => findRoles(row, 'requirement-text')[0].textContent)
+  const storedItems = () => JSON.parse(fakeStorage.getItem('dsh-vim/requirements/v1')).workspaces.w1
+  const idsBefore = storedItems().map((item) => item.id)
+
+  fireOn(findRoles(rows()[0], 'requirement-edit')[0], 'mousedown', { preventDefault() {}, stopPropagation() {} })
+  const editInput = findRoles(rows()[0], 'requirement-edit-input')[0]
+  assert.equal(editInput.tagName, 'TEXTAREA', 'editing uses the growing field too')
+  assert.equal(editInput.value, '第一条', 'the field opens on the point’s own words')
+  editInput.value = '改过的第一条'
+  fireOn(editInput, 'input', {})
+  fireOn(editInput, 'keydown', { key: 'Enter', shiftKey: true, preventDefault() {}, stopPropagation() {} })
+  assert.ok(findRoles(rows()[0], 'requirement-edit-input')[0], 'Shift+Enter keeps the editor open')
+  fireOn(editInput, 'keydown', { key: 'Enter', preventDefault() {}, stopPropagation() {} })
+  assert.deepEqual(texts(), ['改过的第一条', '第二条'], 'the edited point keeps its place')
+  assert.deepEqual(storedItems().map((item) => item.id), idsBefore, 'editing keeps the same identity')
+
+  fireOn(findRoles(rows()[1], 'requirement-edit')[0], 'mousedown', { preventDefault() {}, stopPropagation() {} })
+  const cancelInput = findRoles(rows()[1], 'requirement-edit-input')[0]
+  cancelInput.value = '不要保存'
+  fireOn(cancelInput, 'keydown', { key: 'Escape', preventDefault() {}, stopPropagation() {} })
+  assert.deepEqual(texts(), ['改过的第一条', '第二条'], 'Escape drops the edit')
+
+  fireOn(findRoles(rows()[1], 'requirement-delete')[0], 'mousedown', { preventDefault() {}, stopPropagation() {} })
+  assert.deepEqual(texts(), ['改过的第一条'], 'the row’s delete drops just that point')
+  assert.deepEqual(storedItems().map((item) => item.text), ['改过的第一条'], 'and storage follows')
+  tap('Escape', { target: body })
+  assert.equal(findRoles(body, 'implement').length, 0, 'Escape closes the window')
+})
+
+check('the task window drops the needs button and adds and deletes workspaces from the header', async () => {
+  registry.publish([], [
+    { workspaceId: 'w1', title: 'dsh-vim', path: '/work/dsh-vim', sessionIds: ['a'] },
+    { workspaceId: 'w2', title: 'api-service', path: '/work/api', sessionIds: ['b'] },
+  ])
+  seed([
+    { id: 'a', displayTitle: 'a', updatedAt: ago(1) },
+    { id: 'b', displayTitle: 'b', updatedAt: ago(2) },
+  ])
+  workspaceOps.folder = '/work/new-proj'
+  tap('f')
+  assert.equal(findRoles(taskWindowHost(), 'workspace-requirements').length, 0, 'workspace headings no longer offer needs')
+  const add = findRoles(taskWindowHost(), 'workspace-add')[0]
+  assert.ok(add, 'the header offers adding a workspace')
+  fireOn(add, 'mousedown', { preventDefault() {}, stopPropagation() {} })
+  await flush()
+  assert.equal(workspaceOps.picks, 1, 'the host directory picker was asked once')
+  assert.deepEqual(workspaceOps.creates, [{ path: '/work/new-proj' }], 'the picked folder becomes a workspace')
+  assert.ok(footerText().includes(expectedLabel('workspaceAdded')), 'the footer names what was added')
+
+  workspaceOps.folder = null
+  fireOn(add, 'mousedown', { preventDefault() {}, stopPropagation() {} })
+  await flush()
+  assert.equal(workspaceOps.creates.length, 1, 'cancelling the picker adds nothing')
+
+  const before = workspaceOps.deletes.length
+  const del = findRoles(taskWindowHost(), 'workspace-delete').find((node) => node.getAttribute('data-workspace-id') === 'w2')
+  assert.ok(del, 'every workspace heading offers a delete button')
+  fireOn(del, 'mousedown', { preventDefault() {}, stopPropagation() {} })
+  assert.equal(workspaceOps.deletes.length, before, 'the first press only arms the confirmation')
+  assert.ok(findRoles(taskWindowHost(), 'workspace-delete-confirm')[0], 'the heading asks to confirm')
+  tap('Escape')
+  assert.equal(fakeWindow.__dshVim.palette().open, true, 'Escape takes the confirmation back, not the window')
+  assert.equal(workspaceOps.deletes.length, before, 'and nothing was deleted')
+  const delAgain = findRoles(taskWindowHost(), 'workspace-delete').find((node) => node.getAttribute('data-workspace-id') === 'w2')
+  fireOn(delAgain, 'mousedown', { preventDefault() {}, stopPropagation() {} })
+  fireOn(findRoles(taskWindowHost(), 'workspace-delete-confirm')[0], 'mousedown', { preventDefault() {}, stopPropagation() {} })
+  await flush()
+  assert.deepEqual(workspaceOps.deletes, ['w2'], 'confirming deletes that workspace through the host')
+  assert.ok(footerText().includes(expectedLabel('workspaceDeleted')), 'the footer says what was deleted')
+  tap('Escape')
+})
+
+checkAsync('inbox needs choose a real workspace to be implemented in', async () => {
+  registry.publish([], [
+    { workspaceId: 'w1', title: 'dsh-vim', path: '/work/dsh-vim', sessionIds: ['a'] },
+  ])
+  seed([{ id: 'a', displayTitle: 'a', updatedAt: ago(1) }])
+  fakeStorage.setItem('dsh-vim/requirements/v1', JSON.stringify({
+    v: 1,
+    workspaces: { '@inbox': [{ id: 'r1', text: '收件箱里的需求' }] },
+  }))
+  newSessions.results.push('from-inbox')
+  opened.length = 0
+  const popup = pickImplementWorkspace(expectedLabel('boardInbox'))
+  assert.ok(popup, 'the inbox can be chosen')
+  const row = findRoles(popup, 'requirement-row')[0]
+  assert.equal(findRoles(row, 'requirement-text')[0].textContent, '收件箱里的需求')
+  fireOn(row, 'click', { preventDefault() {}, stopPropagation() {} })
+  fireOn(findRoles(popup, 'requirement-start')[0], 'mousedown', { preventDefault() {}, stopPropagation() {} })
+  const target = findRoles(body, 'implement')[0]
+  assert.ok(target, 'inbox needs ask for a target workspace in the same window')
+  assert.equal(findRoles(target, 'requirements').length, 1, 'the needs pane stays where it is')
+  const targets = findRoles(target, 'implement-workspace')
+  assert.deepEqual(targets.map((node) => node.getAttribute('data-workspace-id')), ['w1'], 'the rail offers only real workspaces as targets, not the inbox')
+  assert.equal(findRoles(popup, 'requirement-status')[0].textContent, expectedLabel('implementHintTarget'), 'the footer says how to pick one')
+  fireOn(targets[0], 'mousedown', { preventDefault() {}, stopPropagation() {} })
+  await flush()
+  assert.deepEqual(newSessions.calls, [{ workspaceId: 'w1' }], 'the conversation starts in the chosen workspace')
+  assert.deepEqual(opened, ['from-inbox'], 'and opens')
+  assert.deepEqual(handoffQueues()['from-inbox'], ['收件箱里的需求'], 'the ticked point goes into the draft')
+  const storedInbox = JSON.parse(fakeStorage.getItem('dsh-vim/requirements/v1')).workspaces['@inbox']
+  assert.equal(storedInbox[0].done, true, 'the inbox point is marked done')
+  assert.equal(storedInbox[0].sessionId, 'from-inbox', 'and points at the conversation it started')
+})
+
+check('an inbox need can be dragged onto a workspace row', () => {
+  registry.publish([], [
+    { workspaceId: 'w1', title: 'dsh-vim', path: '/work/dsh-vim', sessionIds: ['a'] },
+    { workspaceId: 'w2', title: 'api-service', path: '/work/api', sessionIds: ['b'] },
+  ])
+  seed([
+    { id: 'a', displayTitle: 'a', updatedAt: ago(1) },
+    { id: 'b', displayTitle: 'b', updatedAt: ago(2) },
+  ])
+  fakeStorage.setItem('dsh-vim/requirements/v1', JSON.stringify({
+    v: 1,
+    workspaces: {
+      '@inbox': [
+        { id: 'r1', text: '收件箱里的需求' },
+        { id: 'r2', text: '留下的需求' },
+      ],
+    },
+  }))
+  const pane = pickImplementWorkspace(expectedLabel('boardInbox'))
+  const rows = () => findRoles(pane, 'requirement-row')
+  const texts = () => findRoles(pane, 'requirement-text').map((node) => node.textContent)
+  const railRow = (id) => findRoles(body, 'implement-workspace').find((node) => node.getAttribute('data-workspace-id') === id)
+  assert.equal(rows()[0].getAttribute('draggable'), 'true', 'an open point can be dragged')
+  const transfer = { setData() {}, effectAllowed: '', dropEffect: '' }
+  fireOn(rows()[0], 'dragstart', { dataTransfer: transfer })
+  const target = railRow('w1')
+  fireOn(target, 'dragover', { dataTransfer: transfer, preventDefault() {}, stopPropagation() {} })
+  assert.equal(target.getAttribute('data-drop'), 'true', 'the hovered workspace row marks where it will land')
+  fireOn(target, 'drop', { dataTransfer: transfer, preventDefault() {}, stopPropagation() {} })
+  assert.deepEqual(texts(), ['留下的需求'], 'the dragged point leaves the inbox list')
+  const stored = JSON.parse(fakeStorage.getItem('dsh-vim/requirements/v1'))
+  assert.deepEqual(stored.workspaces.w1.map((item) => item.text), ['收件箱里的需求'], 'and lands under that workspace')
+  assert.deepEqual(stored.workspaces['@inbox'].map((item) => item.text), ['留下的需求'], 'with the rest of the inbox intact')
+  assert.equal(findRoles(railRow('w1'), 'implement-workspace-count')[0].textContent, '1', 'the rail badge counts the new point')
+})
+
+check('editing a need can also move it to another workspace', () => {
+  registry.publish([], [
+    { workspaceId: 'w1', title: 'dsh-vim', path: '/work/dsh-vim', sessionIds: ['a'] },
+    { workspaceId: 'w2', title: 'api-service', path: '/work/api', sessionIds: ['b'] },
+  ])
+  seed([
+    { id: 'a', displayTitle: 'a', updatedAt: ago(1) },
+    { id: 'b', displayTitle: 'b', updatedAt: ago(2) },
+  ])
+  fakeStorage.setItem('dsh-vim/requirements/v1', JSON.stringify({
+    v: 1,
+    workspaces: { '@inbox': [{ id: 'r1', text: '收件箱里的需求' }] },
+  }))
+  const pane = pickImplementWorkspace(expectedLabel('boardInbox'))
+  fireOn(findRoles(pane, 'requirement-edit')[0], 'mousedown', { preventDefault() {}, stopPropagation() {} })
+  const editor = findRoles(pane, 'requirement-edit-input')[0]
+  const picker = findRoles(pane, 'requirement-edit-workspace')[0]
+  assert.equal(picker.tagName, 'SELECT', 'the editor offers a workspace selector')
+  assert.equal(picker.value, '@inbox', 'it starts on the workspace the point sits in')
+  assert.deepEqual(picker.children.map((option) => option.value), ['@inbox', 'w1', 'w2'], 'and lists every workspace plus the inbox')
+  editor.value = '改过并移动'
+  picker.value = 'w2'
+  fireOn(editor, 'keydown', { key: 'Enter', preventDefault() {}, stopPropagation() {} })
+  assert.equal(findRoles(pane, 'requirement-row').length, 0, 'the moved point leaves the inbox list')
+  const stored = JSON.parse(fakeStorage.getItem('dsh-vim/requirements/v1'))
+  assert.equal(stored.workspaces['@inbox'], undefined, 'the inbox no longer holds it')
+  assert.deepEqual(stored.workspaces.w2, [{ id: 'r1', text: '改过并移动' }], 'it lands in the chosen workspace with the edited text')
+  const target = findRoles(body, 'implement-workspace').find((node) => node.getAttribute('data-workspace-id') === 'w2')
+  fireOn(target, 'mousedown', { preventDefault() {}, stopPropagation() {} })
+  assert.deepEqual(findRoles(pane, 'requirement-text').map((node) => node.textContent), ['改过并移动'], 'and shows up there')
+})
+
+check('the implement window ticks every open need at once and switches workspaces in place', () => {
+  registry.publish([], [
+    { workspaceId: 'w1', title: 'dsh-vim', path: '/work/dsh-vim', sessionIds: ['a'] },
+    { workspaceId: 'w2', title: 'api-service', path: '/work/api', sessionIds: ['b'] },
+  ])
+  seed([
+    { id: 'a', displayTitle: 'a', updatedAt: ago(1) },
+    { id: 'b', displayTitle: 'b', updatedAt: ago(2) },
+  ])
+  fakeStorage.setItem('dsh-vim/requirements/v1', JSON.stringify({
+    v: 1,
+    workspaces: {
+      w1: [
+        { id: 'r1', text: '第一条' },
+        { id: 'r2', text: '第二条' },
+        { id: 'r3', text: '已完成的需求', done: true, sessionId: 'a' },
+      ],
+      w2: [{ id: 'r4', text: '另一个工作区' }],
+    },
+  }))
+  const pane = pickImplementWorkspace('dsh-vim')
+  const checks = () => findRoles(pane, 'requirement-check')
+  const ticked = () => checks().map((node) => node.getAttribute('aria-checked'))
+  const texts = () => findRoles(pane, 'requirement-text').map((node) => node.textContent)
+  const rail = () => findRoles(body, 'implement')[0]
+  const wsRow = (id) => findRoles(rail(), 'implement-workspace').find((node) => node.getAttribute('data-workspace-id') === id)
+  assert.deepEqual(ticked(), ['false', 'false'], 'open points start unticked')
+  assert.equal(findRoles(wsRow('w1'), 'implement-workspace-count')[0].textContent, '2', 'the rail counts only open points')
+  const all = findRoles(pane, 'requirement-select-all')[0]
+  assert.ok(all, 'the footer offers select all')
+  assert.equal(all.style.display, '', 'when there are open points')
+  assert.equal(all.textContent, expectedLabel('requirementsSelectAll'), 'named for what it does')
+  fireOn(all, 'mousedown', { preventDefault() {}, stopPropagation() {} })
+  assert.deepEqual(ticked(), ['true', 'true'], 'one press ticks every open point')
+  assert.deepEqual(texts(), ['第一条', '第二条', '已完成的需求'], 'and leaves the done one out')
+  assert.equal(findRoles(pane, 'requirement-start')[0].textContent, expectedLabel('requirementsStart') + ' · 2', 'the start button counts them')
+  assert.equal(findRoles(pane, 'requirement-select-all')[0].textContent, expectedLabel('requirementsDeselectAll'), 'and the button offers to clear them')
+  fireOn(findRoles(pane, 'requirement-select-all')[0], 'mousedown', { preventDefault() {}, stopPropagation() {} })
+  assert.deepEqual(ticked(), ['false', 'false'], 'a second press clears the selection')
+  tap('a', { target: body })
+  assert.deepEqual(ticked(), ['true', 'true'], 'A ticks every open point from the keyboard')
+  tap('s', { target: body })
+  assert.equal(findRoles(body, 'implement')[0].getAttribute('data-zone'), 'rail', 's moves left back to the rail')
+  tap('d', { target: body })
+  assert.equal(findRoles(body, 'implement').length, 1, 'choosing a workspace keeps the one window')
+  assert.deepEqual(texts(), ['另一个工作区'], 'and swaps the needs pane in place')
+  assert.equal(findRoles(pane, 'requirement-start')[0].textContent, expectedLabel('requirementsStart'), 'the selection belongs to the workspace it was made in')
+  tap('e', { target: body })
+  assert.deepEqual(texts(), ['第一条', '第二条', '已完成的需求'], 'e moves back up to the previous workspace')
+  tap('f', { target: body })
+  assert.equal(findRoles(body, 'implement')[0].getAttribute('data-zone'), 'pick', 'f moves right into the list')
+  assert.equal(findRoles(pane, 'requirement-row')[0].getAttribute('data-active'), 'true', 'landing on the first point')
+  assert.equal(findRoles(pane, 'requirement-select-all')[0].style.display, '', 'which still has open points to select all')
+  tap('Escape', { target: body })
+  assert.equal(findRoles(body, 'implement').length, 0, 'Escape closes the window')
+})
+
+check('r and i open the same one-screen needs window with the add field focused', () => {
+  registry.publish([], [
+    { workspaceId: 'w1', title: 'dsh-vim', path: '/work/dsh-vim', sessionIds: ['a'] },
+    { workspaceId: 'w2', title: 'api-service', path: '/work/api', sessionIds: ['b'] },
+  ])
+  seed([
+    { id: 'a', displayTitle: 'a', updatedAt: ago(1) },
+    { id: 'b', displayTitle: 'b', updatedAt: ago(2), retainedBy: { mainView: 1 } },
+  ])
+  assert.ok(tap('r'), 'the capture key is swallowed')
+  const overlay = findRoles(body, 'implement')[0]
+  assert.ok(overlay, 'r opens the needs window')
+  assert.equal(overlay.getAttribute('data-zone'), 'input', 'with the add field focused first')
+  const input = findRoles(overlay, 'requirement-input')[0]
+  assert.equal(fakeDocument.activeElement, input, 'the caret is already in the field')
+  assert.deepEqual(
+    findRoles(overlay, 'implement-workspace').map((row) => row.getAttribute('data-workspace-id')),
+    ['@inbox', 'w1', 'w2'],
+    'the inbox leads the rail'
+  )
+  input.value = '先记到收件箱'
+  fireOn(input, 'keydown', { key: 'Enter', preventDefault() {}, stopPropagation() {} })
+  let stored = JSON.parse(fakeStorage.getItem('dsh-vim/requirements/v1'))
+  assert.deepEqual(stored.workspaces['@inbox'].map((item) => item.text), ['先记到收件箱'], 'Enter files it under the current workspace')
+  assert.equal(input.value, '', 'the field clears for the next thought')
+  assert.equal(findRoles(overlay, 'requirement-row').length, 1, 'the new point joins the list beside the field')
+
+  input.value = '带着字按空格'
+  fireOn(input, 'keydown', { key: ' ', preventDefault() {}, stopPropagation() {} })
+  assert.equal(overlay.getAttribute('data-zone'), 'input', 'Space in a field with words stays typing')
+  input.value = ''
+  fireOn(input, 'keydown', { key: ' ', preventDefault() {}, stopPropagation() {} })
+  assert.equal(overlay.getAttribute('data-zone'), 'rail', 'Space on an empty field leaves for the rail')
+  tap('d', { target: body })
+  const activeWs = () => findRoles(overlay, 'implement-workspace').find((row) => row.getAttribute('aria-selected') === 'true').getAttribute('data-workspace-id')
+  assert.equal(activeWs(), 'w1', 'd steps down to the next workspace')
+  assert.equal(findRoles(overlay, 'requirement-row').length, 0, 'and swaps the right pane to its needs')
+  tap(' ', { target: body })
+  assert.equal(overlay.getAttribute('data-zone'), 'input', 'Space on the rail focuses the field again')
+  assert.equal(fakeDocument.activeElement, input, 'and puts the caret back in it')
+  input.value = '记到 dsh-vim'
+  fireOn(input, 'keydown', { key: 'Enter', preventDefault() {}, stopPropagation() {} })
+  stored = JSON.parse(fakeStorage.getItem('dsh-vim/requirements/v1'))
+  assert.deepEqual(stored.workspaces.w1.map((item) => item.text), ['记到 dsh-vim'], 'a need typed after switching lands in that workspace')
+
+  tap('Escape', { target: body })
+  assert.equal(findRoles(body, 'implement').length, 0, 'Escape closes the window')
+  tap('i')
+  const again = findRoles(body, 'implement')[0]
+  assert.ok(again, 'i opens the same needs window')
+  assert.equal(findRoles(again, 'requirements').length, 1, 'with the same panes')
+  tap('Escape', { target: body })
+})
+
+checkAsync('the needs window walks workspaces with e/d, ticks with Space and starts with f', async () => {
+  registry.publish([], [
+    { workspaceId: 'w1', title: 'dsh-vim', path: '/work/dsh-vim', sessionIds: ['a'] },
+    { workspaceId: 'w2', title: 'api-service', path: '/work/api', sessionIds: ['b'] },
+  ])
+  seed([
+    { id: 'a', displayTitle: 'a', updatedAt: ago(1) },
+    { id: 'b', displayTitle: 'b', updatedAt: ago(2) },
+  ])
+  fakeStorage.setItem('dsh-vim/requirements/v1', JSON.stringify({
+    v: 1,
+    workspaces: {
+      w1: [{ id: 'r1', text: '第一条' }, { id: 'r2', text: '第二条' }],
+      '@inbox': [{ id: 'r3', text: '收件箱里的需求' }],
+    },
+  }))
+  newSessions.results.push('inbox-made')
+  opened.length = 0
+  tap('r')
+  const input = findRoles(body, 'requirement-input')[0]
+  fireOn(input, 'keydown', { key: ' ', preventDefault() {}, stopPropagation() {} })
+  const zone = () => findRoles(body, 'implement')[0].getAttribute('data-zone')
+  const texts = () => findRoles(body, 'requirement-text').map((node) => node.textContent)
+  assert.equal(zone(), 'rail', 'Space leaves the empty field for the rail')
+  tap('e', { target: body })
+  assert.equal(zone(), 'rail', 'e at the top of the rail stays put')
+  tap('d', { target: body })
+  assert.deepEqual(texts(), ['第一条', '第二条'], 'd steps down and swaps the needs pane')
+  tap('f', { target: body })
+  assert.equal(zone(), 'pick', 'f moves right into the needs list')
+  tap(' ', { target: body })
+  tap('d', { target: body })
+  tap(' ', { target: body })
+  assert.equal(findRoles(body, 'requirement-start')[0].textContent, expectedLabel('requirementsStart') + ' · 2', 'Space ticks each point under the cursor')
+  tap('s', { target: body })
+  assert.equal(zone(), 'rail', 's moves left back to the rail')
+  tap('e', { target: body })
+  assert.deepEqual(texts(), ['收件箱里的需求'], 'e reaches the inbox above')
+  tap('f', { target: body })
+  tap(' ', { target: body })
+  tap('f', { target: body })
+  assert.equal(zone(), 'rail', 'starting inbox needs turns the rail into target workspaces')
+  assert.deepEqual(
+    findRoles(body, 'implement-workspace').map((row) => row.getAttribute('data-workspace-id')),
+    ['w1', 'w2'],
+    'only real workspaces are offered as targets'
+  )
+  tap('d', { target: body })
+  tap('f', { target: body })
+  await flush()
+  assert.deepEqual(newSessions.calls, [{ workspaceId: 'w2' }], 'f confirms the target and starts the conversation there')
+  assert.deepEqual(opened, ['inbox-made'], 'and opens it')
+  assert.deepEqual(handoffQueues()['inbox-made'], ['收件箱里的需求'], 'the ticked point goes into the draft')
+  const stored = JSON.parse(fakeStorage.getItem('dsh-vim/requirements/v1'))
+  assert.equal(stored.workspaces['@inbox'][0].done, true, 'the inbox point is marked done')
+  assert.equal(stored.workspaces.w1[0].done, undefined, 'the points in w1 were left alone')
+  assert.equal(findRoles(body, 'implement').length, 0, 'the window closes once the conversation opens')
+})
+
+checkAsync('f in a real workspace starts a conversation for the ticked points', async () => {
+  registry.publish([], [
+    { workspaceId: 'w1', title: 'dsh-vim', path: '/work/dsh-vim', sessionIds: ['a'] },
+  ])
+  seed([{ id: 'a', displayTitle: 'a', updatedAt: ago(1) }])
+  fakeStorage.setItem('dsh-vim/requirements/v1', JSON.stringify({
+    v: 1,
+    workspaces: { w1: [{ id: 'r1', text: '第一条' }, { id: 'r2', text: '第二条' }] },
+  }))
+  newSessions.results.push('real')
+  opened.length = 0
+  tap('i')
+  const input = findRoles(body, 'requirement-input')[0]
+  fireOn(input, 'keydown', { key: ' ', preventDefault() {}, stopPropagation() {} })
+  tap('d', { target: body })
+  tap('f', { target: body })
+  tap(' ', { target: body })
+  tap('f', { target: body })
+  await flush()
+  assert.deepEqual(newSessions.calls, [{ workspaceId: 'w1' }], 'f starts the conversation in the current workspace')
+  assert.deepEqual(handoffQueues().real, ['第一条'], 'only the ticked point goes into the draft')
+  assert.deepEqual(opened, ['real'], 'and the conversation opens')
+})
+
+checkAsync('c continues the ticked needs in an existing conversation of the workspace', async () => {
+  registry.publish([], [
+    { workspaceId: 'w1', title: 'dsh-vim', path: '/work/dsh-vim', sessionIds: ['a', 'b'] },
+  ])
+  seed([
+    { id: 'a', displayTitle: 'alpha', updatedAt: ago(1), retainedBy: { mainView: 1 } },
+    { id: 'b', displayTitle: 'beta', updatedAt: ago(2) },
+  ])
+  fakeStorage.setItem('dsh-vim/requirements/v1', JSON.stringify({
+    v: 1,
+    workspaces: { w1: [{ id: 'r1', text: '第一条' }, { id: 'r2', text: '第二条' }] },
+  }))
+  opened.length = 0
+  tap('i')
+  const input = findRoles(body, 'requirement-input')[0]
+  fireOn(input, 'keydown', { key: ' ', preventDefault() {}, stopPropagation() {} })
+  tap('d', { target: body })
+  tap('f', { target: body })
+  tap(' ', { target: body })
+  tap('d', { target: body })
+  tap(' ', { target: body })
+  fireOn(findRoles(body, 'requirement-continue')[0], 'mousedown', { preventDefault() {}, stopPropagation() {} })
+  const rows = () => findRoles(body, 'implement-session')
+  assert.deepEqual(
+    rows().map((row) => row.getAttribute('data-session-id')),
+    ['a', 'b'],
+    'the rail lists the workspace conversations'
+  )
+  assert.equal(rows()[0].getAttribute('aria-selected'), 'true', 'the conversation on screen starts highlighted')
+  assert.equal(findRoles(body, 'implement-title')[0].textContent, expectedLabel('implementSessionTitle'), 'the title asks which conversation to continue in')
+  assert.equal(findRoles(body, 'requirement-status')[0].textContent, expectedLabel('implementHintSession'), 'the footer says how to pick one')
+  tap('d', { target: body })
+  assert.equal(rows()[1].getAttribute('aria-selected'), 'true', 'd moves the highlight down')
+  tap('f', { target: body })
+  await flush()
+  assert.deepEqual(newSessions.calls, [], 'no conversation is created')
+  assert.deepEqual(opened, ['b'], 'the chosen conversation opens')
+  assert.deepEqual(handoffQueues().b, ['第一条\n第二条'], 'the ticked points go into its draft')
+  assert.ok(!renames.calls.some((call) => call.id === 'b' && call.title), 'its title is left alone')
+  const stored = JSON.parse(fakeStorage.getItem('dsh-vim/requirements/v1')).workspaces.w1
+  assert.equal(stored[0].done, true, 'the first point is marked done')
+  assert.equal(stored[0].sessionId, 'b', 'against the conversation it continued in')
+  assert.equal(stored[1].done, true, 'the second point is marked done too')
+  assert.equal(stored[1].sessionId, 'b', 'against the same conversation')
+  assert.equal(findRoles(body, 'implement').length, 0, 'the window closes once the conversation opens')
+})
+
+checkAsync('a conversation continued from needs shows in F today even before its updatedAt moves', async () => {
+  registry.publish([], [
+    { workspaceId: 'w1', title: 'virgo', path: '/work/virgo', sessionIds: ['old', 'new'] },
+  ])
+  seed([
+    // One second before local midnight: yesterday by the task window's own rule.
+    { id: 'old', displayTitle: 'atlas', updatedAt: todayAt(0) - 5000 },
+    { id: 'new', displayTitle: 'recent', updatedAt: ago(1) },
+  ])
+  fakeStorage.setItem('dsh-vim/requirements/v1', JSON.stringify({
+    v: 1,
+    workspaces: { w1: [{ id: 'r1', text: '继续这条' }] },
+  }))
+  opened.length = 0
+  tap('i')
+  const input = findRoles(body, 'requirement-input')[0]
+  fireOn(input, 'keydown', { key: ' ', preventDefault() {}, stopPropagation() {} })
+  tap('d', { target: body })
+  tap('f', { target: body })
+  tap(' ', { target: body })
+  tap('c', { target: body })
+  assert.equal(findRoles(body, 'implement-session')[0].getAttribute('data-session-id'), 'new', 'newest first')
+  tap('d', { target: body })
+  assert.equal(findRoles(body, 'implement-session')[1].getAttribute('data-session-id'), 'old')
+  tap('f', { target: body })
+  await flush()
+  assert.deepEqual(opened, ['old'], 'continues in the yesterday conversation')
+  assert.equal(
+    JSON.parse(fakeStorage.getItem('dsh-vim/f-visibility/v1')).activity.old !== undefined,
+    true,
+    'the continuation is stamped as local activity today'
+  )
+  tap('f', { target: body })
+  assert.equal(fakeWindow.__dshVim.palette().open, true, 'the task window opens after continuing')
+  assert.ok(renderedRowIds().includes('old'), 'F lists the continued conversation today')
+  assert.ok(renderedRowIds().includes('new'), 'beside the conversation already active today')
+  tap('Escape')
+})
+
+checkAsync('inbox needs can continue in an existing conversation after choosing the workspace', async () => {
+  registry.publish([], [
+    { workspaceId: 'w1', title: 'dsh-vim', path: '/work/dsh-vim', sessionIds: ['a'] },
+    { workspaceId: 'w2', title: 'api-service', path: '/work/api', sessionIds: ['cont'] },
+  ])
+  seed([
+    { id: 'a', displayTitle: 'alpha', updatedAt: ago(1) },
+    { id: 'cont', displayTitle: 'gamma', updatedAt: ago(2) },
+  ])
+  fakeStorage.setItem('dsh-vim/requirements/v1', JSON.stringify({
+    v: 1,
+    workspaces: { '@inbox': [{ id: 'r1', text: '收件箱里的需求' }] },
+  }))
+  opened.length = 0
+  tap('i')
+  const input = findRoles(body, 'requirement-input')[0]
+  fireOn(input, 'keydown', { key: ' ', preventDefault() {}, stopPropagation() {} })
+  tap('f', { target: body })
+  tap(' ', { target: body })
+  tap('c', { target: body })
+  assert.deepEqual(
+    findRoles(body, 'implement-workspace').map((row) => row.getAttribute('data-workspace-id')),
+    ['w1', 'w2'],
+    'the inbox needs choose a workspace first'
+  )
+  assert.equal(findRoles(body, 'requirement-status')[0].textContent, expectedLabel('implementHintTarget'), 'the footer asks for a workspace')
+  tap('d', { target: body })
+  tap('f', { target: body })
+  assert.deepEqual(
+    findRoles(body, 'implement-session').map((row) => row.getAttribute('data-session-id')),
+    ['cont'],
+    'then the rail lists that workspace conversations'
+  )
+  assert.equal(findRoles(body, 'requirement-status')[0].textContent, expectedLabel('implementHintSession'), 'and the footer asks for a conversation')
+  tap('f', { target: body })
+  await flush()
+  assert.deepEqual(newSessions.calls, [], 'no conversation is created')
+  assert.deepEqual(opened, ['cont'], 'the chosen conversation opens')
+  assert.deepEqual(handoffQueues().cont, ['收件箱里的需求'], 'the ticked point goes into its draft')
+  const inbox = JSON.parse(fakeStorage.getItem('dsh-vim/requirements/v1')).workspaces['@inbox']
+  assert.equal(inbox[0].done, true, 'the inbox point is marked done')
+  assert.equal(inbox[0].sessionId, 'cont', 'against the conversation it continued in')
+})
+
+checkAsync('the continue-in-session picker follows the sidebar order, pinned first then newest', async () => {
+  registry.publish([], [
+    { workspaceId: 'w1', title: 'dsh-vim', path: '/work/dsh-vim', sessionIds: ['a', 'b', 'c'] },
+  ], ['c'])
+  // First reading: `a` is newest. The task window files its fixed ledger
+  // here ([a, b, c]), which the picker must not inherit once recency moves.
+  seed([
+    { id: 'a', displayTitle: 'alpha', updatedAt: ago(1) },
+    { id: 'b', displayTitle: 'beta', updatedAt: ago(2) },
+    { id: 'c', displayTitle: 'gamma', updatedAt: ago(3) },
+  ])
+  fakeStorage.setItem('dsh-vim/requirements/v1', JSON.stringify({
+    v: 1,
+    workspaces: { w1: [{ id: 'r1', text: '第一条' }] },
+  }))
+  tap('f')
+  tap('Escape')
+  // Now `b` is the most recently updated; `c` stays pinned.
+  seed([
+    { id: 'a', displayTitle: 'alpha', updatedAt: ago(3) },
+    { id: 'b', displayTitle: 'beta', updatedAt: ago(1) },
+    { id: 'c', displayTitle: 'gamma', updatedAt: ago(2) },
+  ])
+  opened.length = 0
+  tap('i')
+  const input = findRoles(body, 'requirement-input')[0]
+  fireOn(input, 'keydown', { key: ' ', preventDefault() {}, stopPropagation() {} })
+  tap('d', { target: body })
+  tap('f', { target: body })
+  tap(' ', { target: body })
+  tap('c', { target: body })
+  assert.deepEqual(
+    findRoles(body, 'implement-session').map((row) => row.getAttribute('data-session-id')),
+    ['c', 'b', 'a'],
+    'the pinned conversation leads, the rest follow the recent-update order the sidebar shows'
+  )
+  tap('Escape', { target: body })
+})
+
+check('s cancels the conversation choice and keeps the ticks; an empty workspace says so', () => {
+  registry.publish([], [
+    { workspaceId: 'w1', title: 'dsh-vim', path: '/work/dsh-vim', sessionIds: ['a'] },
+    { workspaceId: 'w2', title: 'empty-one', path: '/work/none', sessionIds: [] },
+  ])
+  seed([{ id: 'a', displayTitle: 'alpha', updatedAt: ago(1) }])
+  fakeStorage.setItem('dsh-vim/requirements/v1', JSON.stringify({
+    v: 1,
+    workspaces: {
+      w1: [{ id: 'r1', text: '第一条' }],
+      w2: [{ id: 'r2', text: '空工作区' }],
+    },
+  }))
+  tap('i')
+  const input = findRoles(body, 'requirement-input')[0]
+  fireOn(input, 'keydown', { key: ' ', preventDefault() {}, stopPropagation() {} })
+  tap('d', { target: body })
+  tap('f', { target: body })
+  tap(' ', { target: body })
+  tap('c', { target: body })
+  assert.deepEqual(
+    findRoles(body, 'implement-session').map((row) => row.getAttribute('data-session-id')),
+    ['a'],
+    'the workspace conversations are offered'
+  )
+  const zone = () => findRoles(body, 'implement')[0].getAttribute('data-zone')
+  assert.equal(zone(), 'rail', 'the choice lives on the rail')
+  tap('s', { target: body })
+  assert.equal(zone(), 'pick', 's drops the choice and returns to the needs list')
+  assert.equal(findRoles(body, 'implement-session').length, 0, 'the conversation rows are gone')
+  assert.equal(findRoles(body, 'requirement-check')[0].getAttribute('aria-checked'), 'true', 'the ticked point is kept')
+  tap('c', { target: body })
+  tap('s', { target: body })
+  tap('s', { target: body })
+  assert.equal(zone(), 'rail', 's again moves left to the workspace rail')
+  tap('d', { target: body })
+  assert.deepEqual(findRoles(body, 'requirement-text').map((node) => node.textContent), ['空工作区'], 'd reaches the empty workspace')
+  tap('f', { target: body })
+  tap(' ', { target: body })
+  assert.equal(findRoles(body, 'requirement-check')[0].getAttribute('aria-checked'), 'true', 'tick its point')
+  tap('c', { target: body })
+  assert.equal(findRoles(body, 'implement-session').length, 0, 'an empty workspace offers no conversation')
+  assert.equal(findRoles(body, 'implement-session-empty')[0].textContent, expectedLabel('implementNoSession'), 'and says there is nothing to continue in')
+  assert.equal(findRoles(body, 'requirement-status')[0].textContent, expectedLabel('implementHintSession'), 'the footer still explains how to leave')
+  tap('Escape', { target: body })
+  assert.equal(zone(), 'pick', 'Escape cancels the conversation choice back to the needs list')
+  tap('Escape', { target: body })
+  assert.equal(findRoles(body, 'implement').length, 0, 'Escape then closes the window')
+})
+
+check('s in the target choice cancels it and Esc closes the window', () => {
+  registry.publish([], [
+    { workspaceId: 'w1', title: 'dsh-vim', path: '/work/dsh-vim', sessionIds: ['a'] },
+  ])
+  seed([{ id: 'a', displayTitle: 'a', updatedAt: ago(1) }])
+  fakeStorage.setItem('dsh-vim/requirements/v1', JSON.stringify({
+    v: 1,
+    workspaces: { '@inbox': [{ id: 'r1', text: '收件箱里的需求' }] },
+  }))
+  tap('r')
+  const input = findRoles(body, 'requirement-input')[0]
+  fireOn(input, 'keydown', { key: ' ', preventDefault() {}, stopPropagation() {} })
+  tap('f', { target: body })
+  tap(' ', { target: body })
+  tap('f', { target: body })
+  assert.deepEqual(findRoles(body, 'implement-workspace').map((row) => row.getAttribute('data-workspace-id')), ['w1'], 'the rail offers real workspaces')
+  tap('s', { target: body })
+  assert.ok(findRoles(body, 'implement-workspace').some((row) => row.getAttribute('data-workspace-id') === '@inbox'), 's cancels the target choice and brings the inbox back')
+  assert.equal(findRoles(body, 'implement')[0].getAttribute('data-zone'), 'pick', 'returning to the needs list')
+  assert.equal(findRoles(body, 'requirement-check')[0].getAttribute('aria-checked'), 'true', 'with the ticked point kept')
+  tap('Escape', { target: body })
+  assert.equal(findRoles(body, 'implement').length, 0, 'Escape closes the window from the list')
+})
+
+check('the capture and implement keys cannot collide with the page keys or the task window key', () => {
+  assert.equal(fakeWindow.__dshVim.update({ requireKey: 'f' }).error, 'conflict', 'the task-window key is live too')
+  assert.equal(fakeWindow.__dshVim.update({ requireKey: 'd' }).error, 'conflict', 'and so is the scroll key')
+  assert.equal(fakeWindow.__dshVim.update({ requireKey: 'r' }).requireKey, 'r', 'its own seat is fine')
+  assert.equal(fakeWindow.__dshVim.update({ implementKey: 'f' }).error, 'conflict', 'the implement key cannot shadow the task window')
+  assert.equal(fakeWindow.__dshVim.update({ implementKey: 'd' }).error, 'conflict', 'nor take a scroll key')
+  assert.equal(fakeWindow.__dshVim.update({ implementKey: 'i' }).implementKey, 'i', 'its own seat is fine')
+})
+
+checkAsync('a row fork button forks that conversation through the host', async () => {
+  registry.publish([], [
+    { workspaceId: 'w1', title: 'dsh-vim', path: '/work/dsh-vim', sessionIds: ['a'] },
+  ])
+  seed([{ id: 'a', displayTitle: 'parent', updatedAt: ago(1) }])
+  forks.results.push('child')
+  opened.length = 0
+  tap('f')
+  const row = rowNodes().find((node) => node.getAttribute('data-session-id') === 'a')
+  const button = findRoles(row, 'row-fork')[0]
+  assert.ok(button, 'each row offers a fork button')
+  fireOn(button, 'mousedown', { preventDefault() {}, stopPropagation() {} })
+  await flush()
+  assert.deepEqual(forks.calls, [{ sessionId: 'a', increaseTitle: true }], 'the host forks the row’s conversation')
+  assert.deepEqual(opened, [], 'the press does not open the conversation')
+  registry.publish([], [
+    { workspaceId: 'w1', title: 'dsh-vim', path: '/work/dsh-vim', sessionIds: ['a', 'child'] },
+  ])
+  seed([
+    { id: 'a', displayTitle: 'parent', updatedAt: ago(1) },
+    { id: 'child', displayTitle: 'parent (1)', updatedAt: ago(0.5) },
+  ])
+  assert.ok(renderedRowIds().includes('child'), 'the branch shows up in the list')
+  tap('Escape')
+})
+
+check('hiding today’s conversations does not surface an older one', () => {
+  const was = Date.now()
+  const noon = new Date(was)
+  noon.setHours(12, 0, 0, 0)
+  setNow(noon.getTime())
+  try {
+    registry.publish([], [
+      { workspaceId: 'w1', title: 'first', path: 'G:\\work\\first', sessionIds: ['today1', 'today2', 'old'] },
+    ])
+    seed([
+      { id: 'today1', displayTitle: 'today one', updatedAt: ago(1) },
+      { id: 'today2', displayTitle: 'today two', updatedAt: ago(2) },
+      { id: 'old', displayTitle: 'old one', updatedAt: ago(50) },
+    ])
+    tap('f')
+    assert.deepEqual(renderedRowIds(), ['today1', 'today2'], 'only today’s conversations show')
+    const hide = (id) => {
+      const row = rowNodes().find((node) => node.getAttribute('data-session-id') === id)
+      fireOn(findRoles(row, 'row-hide')[0], 'mousedown', { preventDefault() {}, stopPropagation() {} })
+    }
+    hide('today1')
+    assert.deepEqual(renderedRowIds(), ['today2'], 'hiding one today row leaves the other today row')
+    hide('today2')
+    assert.deepEqual(renderedRowIds(), [], 'hiding the rest does not surface an older conversation')
+    assert.ok(!sectionNames().includes('first'), 'and the workspace heading stays off until it has today activity again')
+    tap('Escape')
+  } finally {
+    setNow(was)
+  }
+})
+
+check('a freshly created blank conversation is shown in F under its workspace', () => {
+  registry.publish([], [
+    { workspaceId: 'w1', title: 'dsh-vim', path: '/work/dsh-vim', sessionIds: ['new', 'a'] },
+  ])
+  seed([
+    { id: 'new', displayTitle: '', blank: true, updatedAt: ago(0.01), retainedBy: { mainView: 1 } },
+    { id: 'a', displayTitle: 'old one', updatedAt: ago(1) },
+  ])
+  tap('f')
+  assert.deepEqual(renderedRowIds(), ['new', 'a'], 'the blank conversation has a row in its workspace')
+  assert.equal(nameText(rowNodes()[0]), expectedLabel('untitledSession'), 'and it reads as a new conversation')
+  tap('Escape')
+})
+
+check('a new day starts from today and the restore button brings back the last content day', () => {
+  const was = Date.now()
+  const day1 = new Date(was)
+  day1.setHours(12, 0, 0, 0)
+  setNow(day1.getTime())
+  try {
+    registry.publish([], [
+      { workspaceId: 'w1', title: 'dsh-vim', path: '/work/dsh-vim', sessionIds: ['old', 'other'] },
+    ])
+    seed([
+      { id: 'other', displayTitle: 'older', updatedAt: day1.getTime() - 30 * 60 * 60 * 1000 },
+      { id: 'old', displayTitle: 'yesterday work', updatedAt: day1.getTime() - 1000 },
+    ])
+    tap('f')
+    assert.deepEqual(renderedRowIds(), ['old'], 'the content day shows its active conversation')
+    tap('Escape')
+    const day2 = new Date(day1)
+    day2.setDate(day2.getDate() + 1)
+    setNow(day2.getTime())
+    tap('f')
+    assert.deepEqual(renderedRowIds(), [], 'a new day starts with nothing active yet')
+    const toggle = () => findRoles(taskWindowHost(), 'f-restore')[0]
+    assert.ok(toggle(), 'the header offers a restore toggle')
+    fireOn(toggle(), 'mousedown', { preventDefault() {}, stopPropagation() {} })
+    assert.deepEqual(renderedRowIds(), ['old'], 'restoring shows the last content day’s list')
+    assert.equal(fakeWindow.__dshVim.palette().view, 'restore', 'and the window reports the restore view')
+    fireOn(toggle(), 'mousedown', { preventDefault() {}, stopPropagation() {} })
+    assert.deepEqual(renderedRowIds(), [], 'the toggle goes back to today')
+    assert.equal(fakeWindow.__dshVim.palette().view, 'today', 'and the view follows')
+    tap('Escape')
+  } finally {
+    setNow(was)
+  }
+})
+
+check('the conversation name is dimmed, and no folder prefix crowds the name cell', () => {
   registry.publish([], [{ workspaceId: 'w1', title: 'a folder', path: 'G:\\work\\one', sessionIds: ['a'] }])
   seed([{ id: 'a', displayTitle: 'a name', updatedAt: ago(1) }])
   tap('f')
   const row = rowNodes()[0]
   const name = row.children[0].children.find((c) => c.getAttribute('data-role') === 'nameText')
-  const prefix = folderPrefix(row)
   assert.equal(name.style.opacity, '0.72', 'the name is dimmed so a screen of them can be scanned')
-  assert.equal(prefix.style.opacity, '0.5', 'and the folder label is dimmer still, being the qualifier')
-  // The two must not multiply: the name is dimmed on its own span, so the
-  // prefix inside the same cell keeps the opacity it was given.
-  assert.ok(!row.children[0].style.opacity, 'the cell around them carries no opacity of its own')
+  assert.equal(folderPrefix(row), null, 'the workspace heading carries the folder instead')
+  assert.ok(!row.children[0].style.opacity, 'the cell around the name carries no opacity of its own')
+  tap('Escape')
+})
+
+check('the name column takes the slack and the columns stay aligned down the list', () => {
+  registry.publish([], [{ workspaceId: 'w1', title: 'a folder', path: 'G:\\work\\one', sessionIds: ['a', 'b'] }])
+  seed([
+    { id: 'a', displayTitle: 'short', updatedAt: ago(1) },
+    { id: 'b', displayTitle: 'a much longer title that needs the room', updatedAt: ago(2) },
+  ])
+  tap('f')
+  const rows = rowNodes()
+  assert.ok(
+    String(rows[0].style.gridTemplateColumns).includes('minmax(0, 1fr)'),
+    'the name track takes the slack'
+  )
+  assert.notEqual(rows[0].style.justifyContent, 'start', 'so the columns after it share one edge')
+  assert.equal(
+    rows[0].style.gridTemplateColumns,
+    rows[1].style.gridTemplateColumns,
+    'and every row lays out the same columns'
+  )
+  assert.equal(rows[0].children[0].style.maxWidth, '210px', 'a title is capped to the default panel width')
+  tap('Escape')
+})
+
+check('the configured panel width stays fixed instead of following the content', () => {
+  fakeWindow.__dshVim.update({ paletteWidth: 1180 })
+  registry.publish([], [{ workspaceId: 'w1', title: 'a folder', path: 'G:\\work\\one', sessionIds: ['a', 'b'] }])
+  seed([
+    { id: 'a', displayTitle: 'short', updatedAt: ago(1) },
+    { id: 'b', displayTitle: 'another one', updatedAt: ago(2) },
+  ])
+  tap('f')
+  const host = body.children[body.children.length - 1]
+  const panel = host.children[0]
+  assert.equal(panel.style.width, 'min(1180px, 94vw)', 'the panel keeps the configured width')
+  assert.equal(panel.style.height, '82vh', 'and its configured height')
+  assert.equal(
+    rowNodes()[0].style.gridTemplateColumns,
+    rowNodes()[1].style.gridTemplateColumns,
+    'rows still share one set of columns'
+  )
+  const search = findRoles(taskWindowHost(), 'search')[0]
+  search.value = 'short'
+  fireOn(search, 'input', {})
+  assert.equal(panel.style.width, 'min(1180px, 94vw)', 'and filtering the list does not resize it')
+  assert.equal(panel.style.height, '82vh', 'neither in width nor in height')
   tap('Escape')
 })
 
@@ -1121,7 +3088,6 @@ check('a conversation no folder accounts for is named by nothing', () => {
 })
 
 check('a row being renamed shows the name box, not a prefix in front of it', () => {
-  registry.publish([], [{ workspaceId: 'w1', title: 'dsh-vim', path: 'G:\\桌面\\dsh-vim', sessionIds: ['old'] }])
   seed([
     { id: 'a', displayTitle: 'today', updatedAt: ago(1) },
     { id: 'old', displayTitle: 'older name', updatedAt: ago(40) },
@@ -1139,7 +3105,7 @@ check('a row being renamed shows the name box, not a prefix in front of it', () 
   tap('Escape')
 })
 
-check('the state is the first column, the name the second, the tag the third', () => {
+check('the row order is state, name, actions, tags, turns and time', () => {
   // Pinned rather than derived: a column added later would move every one of
   // these numbers, and nothing else in the suite would notice.
   seed([
@@ -1151,17 +3117,17 @@ check('the state is the first column, the name the second, the tag the third', (
   const tag = hereChip(rows[1])
   assert.ok(tag, 'the row on screen carries the tag')
   assert.equal(rows[1].children[0].style.gridColumn, '2', 'the conversation name is the second column')
-  assert.equal(tag.style.gridColumn, '3', 'the tag is the third')
-  assert.equal(stageBox(rows[1]).style.gridColumn, '4', 'the stage the fourth')
-  assert.equal(rightTracks(rows[1]).length, 4, 'tag, stage, turns, time')
+  assert.ok(rows[1].children[0].children.includes(tag), 'and the tag sits inside that same cell')
+  assert.equal(tagButton(rows[1]).style.gridColumn, '4', 'the tag button is the fourth column')
+  assert.equal(rightTracks(rows[1]).length, 4, 'actions, tags, turns, time')
   assert.equal(rows[0].children[0].style.gridColumn, '2', 'and every other row starts its name at the same x')
   tap('Escape')
   seed([{ id: 'a', displayTitle: 'a', updatedAt: ago(1) }])
   tap('f')
   const bare = rowNodes()[0]
   assert.equal(hereChip(bare), null, 'no row claims to be where you are')
-  assert.equal(rightTracks(bare).length, 3, 'so the list keeps its three right-hand columns')
-  assert.equal(stageBox(bare).style.gridColumn, '3', 'and the stage moves into the gap the tag would have left')
+  assert.equal(rightTracks(bare).length, 4, 'so the list keeps its four right-hand columns')
+  assert.equal(tagButton(bare).style.gridColumn, '4', 'and the tag button keeps its own column')
   tap('Escape')
 })
 
@@ -1214,7 +3180,7 @@ check('a heading is not a row: it is never selectable', () => {
   tap('Escape')
 })
 
-check('what is waiting on the reader leads the list', () => {
+check('a waiting row stays in its workspace and the heading reports it', () => {
   registry.publish([], [
     { workspaceId: 'w1', title: 'a folder', path: 'G:\\work\\one', sessionIds: ['idle', 'ask'] },
   ])
@@ -1226,14 +3192,20 @@ check('what is waiting on the reader leads the list', () => {
   tap('f')
   assert.deepEqual(
     sectionNames(),
-    [expectedLabel('groupMine'), expectedLabel('groupRecent')],
-    'the attention block is its own heading, and the browsing rows keep theirs'
+    ['a folder'],
+    'the workspace is still the one heading'
   )
   assert.deepEqual(
     fakeWindow.__dshVim.palette().rows.map((r) => r.id),
-    ['ask', 'idle'],
-    'the row that needs the reader comes first, however old it is'
+    ['idle', 'ask'],
+    'status never moves the row out of its fixed place'
   )
+  assert.equal(
+    sectionHeaders()[0].count,
+    '1 ' + expectedLabel('headMine'),
+    'the heading says the workspace has something waiting'
+  )
+  assert.ok(stateChip(rowNodes()[1]), 'and the row itself keeps its state chip')
   tap('Escape')
 })
 
@@ -1261,7 +3233,7 @@ check('a conversation waiting since yesterday is not hidden behind More', () => 
   tap('Escape')
 })
 
-check('a row in the attention block is not repeated in the browsing block', () => {
+check('a waiting row is listed once inside its workspace, not lifted into its own block', () => {
   registry.publish([], [
     { workspaceId: 'w1', title: 'a folder', path: 'G:\\work\\one', sessionIds: ['ask', 'idle'] },
   ])
@@ -1273,10 +3245,10 @@ check('a row in the attention block is not repeated in the browsing block', () =
   tap('f')
   const ids = fakeWindow.__dshVim.palette().rows.map((r) => r.id)
   assert.equal(ids.length, new Set(ids).size, 'no conversation appears twice')
-  assert.deepEqual(ids, ['ask', 'idle'], 'the owed row is listed once, in the block that claims it')
-  // A conversation pinned to the top must not also spend the browsing cap.
-  const recent = fakeWindow.__dshVim.palette().sections.find((s) => s.kind === 'recent')
-  assert.deepEqual(recent.ids, ['idle'], 'the browsing block no longer holds the row that moved up')
+  assert.deepEqual(ids, ['ask', 'idle'], 'the owed row is listed once, in its fixed workspace order')
+  const block = fakeWindow.__dshVim.palette().sections[0]
+  assert.equal(block.kind, 'workspace', 'the only block is the workspace')
+  assert.deepEqual(block.ids, ['ask', 'idle'], 'and it holds both rows')
   tap('Escape')
 })
 
@@ -1501,12 +3473,14 @@ check('a clock under a minute shows no duration at all', () => {
     [[expectedLabel('statusRunning')]],
     'under a minute there is no duration worth reading, so none is shown'
   )
+  assert.equal(metaText(rowNodes()[0]), 1 + expectedLabel('hoursAgo'), 'and the time column keeps the plain relative time')
   clock.advance(1000)
   assert.deepEqual(
     renderedStatuses(),
-    [[liveChip('statusRunning', 1)]],
-    'and the first whole minute appears'
+    [[expectedLabel('statusRunning')]],
+    'the state chip stays the bare state'
   )
+  assert.equal(metaText(rowNodes()[0]), elapsedCell(1), 'and the first whole minute appears in the time column')
   tap('Escape')
 })
 
@@ -1529,7 +3503,7 @@ check('a press on a heading switches nothing and moves nothing', () => {
   tap('Escape')
 })
 
-check('a conversation pulled into the window is kept, and the order is recency', () => {
+check('a conversation on screen stays in its workspace place, and the selection follows it', () => {
   registry.publish([], [
     { workspaceId: 'w1', title: 'first', path: 'G:\\work\\first', sessionIds: ['a', 'old'] },
     { workspaceId: 'w2', title: 'second', path: 'G:\\work\\second', sessionIds: ['b'] },
@@ -1540,46 +3514,42 @@ check('a conversation pulled into the window is kept, and the order is recency',
     { id: 'old', displayTitle: 'the one I am in', updatedAt: ago(40), retainedBy: { mainView: 1 } },
   ])
   tap('f')
-  // The pull-in must not become a new sort key: the list is ordered by recency,
-  // and "where I am" is added to the block without being moved to the front of
-  // it — or the list would reshuffle every time the reader switched.
   assert.deepEqual(
     fakeWindow.__dshVim.palette().rows.map((r) => r.id),
-    ['a', 'b', 'old'],
-    'the pulled-in row is loaded without jumping the queue'
+    ['a', 'old', 'b'],
+    'the workspace order holds, and the row on screen is not lifted'
   )
   assert.deepEqual(
     sectionNames(),
-    [expectedLabel('groupRecent')],
-    'it joins the browsing block, which keeps its one heading'
+    ['first', 'second'],
+    'it stays under its own workspace heading'
   )
-  assert.equal(fakeWindow.__dshVim.palette().rows[2].id, 'old', 'and the selection lands on it')
+  assert.equal(fakeWindow.__dshVim.palette().rows[1].id, 'old', 'and the selection lands on it')
+  assert.ok(hereChip(rowNodes()[1]), 'with the chip on that same row')
   tap('Escape')
 })
 
 check('the task window reports its own blocks to the console', () => {
-  // Two lists, with two shapes: the task window is cut into attention blocks
-  // plus one browsing block, and the model picker is a flat list. The debug
-  // readout names the blocks so the cut can be read without counting elements —
-  // a heading is not a row, and the selection index counts conversations only.
+  // The task window now reports fixed workspace blocks; the debug readout names
+  // them so the cut can be read without counting elements — a heading is not a
+  // row, and the selection index counts conversations only.
   registry.publish([], [{ workspaceId: 'w1', title: 'folder', path: 'G:\\work\\one', sessionIds: ['a'] }])
   seed([
     { id: 'a', displayTitle: 'a', updatedAt: ago(1) },
-    { id: 'old', displayTitle: 'old', updatedAt: ago(30) },
+    { id: 'old', displayTitle: 'old', updatedAt: ago(2) },
   ])
   tap('f')
   const state = fakeWindow.__dshVim.palette()
   assert.deepEqual(
     state.sections.map((section) => section.kind),
-    ['recent', 'more'],
-    'block by block, heading by heading'
+    ['workspace', 'workspace'],
+    'block by block: one workspace, then the ungrouped rows'
   )
-  assert.equal(state.sections[0].label, expectedLabel('groupRecent'), 'the browsing block names itself, not a folder')
+  assert.equal(state.sections[0].label, 'folder', 'the first block names its workspace')
   assert.deepEqual(state.sections[0].ids, ['a'], 'and says which conversations it holds')
   assert.equal(state.sections[0].count, 1, 'a block counts its rows')
-  assert.equal(state.sections[1].label, expectedLabel('groupMore'), 'the other block is the More seat')
-  assert.equal(state.sections[1].count, 1, 'which counts what is still behind it')
-  assert.deepEqual(state.sections[1].ids, [], 'and holds nothing yet')
+  assert.equal(state.sections[1].label, expectedLabel('groupUngrouped'), 'the loose row gets its own block')
+  assert.deepEqual(state.sections[1].ids, ['old'], 'which holds the row no workspace claims')
   tap('Escape')
 })
 
@@ -1594,7 +3564,7 @@ check('opening the window does not reorder a folder for the row you are in', () 
   ])
   tap('f')
   const state = fakeWindow.__dshVim.palette()
-  assert.deepEqual(state.rows.map((r) => r.id), ['a', 'b', 'c'], 'recency holds, inside the folder')
+  assert.deepEqual(state.rows.map((r) => r.id), ['a', 'b', 'c'], 'the fixed order holds')
   assert.equal(state.index, 2, 'the selection is the row you are in, at the bottom')
   assert.ok(hereChip(rowNodes()[2]), 'and the chip marks it there')
   tap('Escape')
@@ -1725,7 +3695,7 @@ check('a running conversation is marked, and the window is real DOM', () => {
   tap('f')
   const host = body.children[body.children.length - 1]
   assert.ok(host, 'the window must be appended to the body')
-  const list = host.children[0].children[1]
+  const list = listContainer()
   // The list carries a heading above the "in flight" block now, so "one row per
   // conversation" is counted on the rows, not on the list's raw children.
   const rows = rowNodes()
@@ -1742,7 +3712,7 @@ check('an empty catalogue shows a placeholder instead of nothing', () => {
   seed([])
   tap('f')
   const host = body.children[body.children.length - 1]
-  const list = host.children[0].children[1]
+  const list = listContainer()
   assert.equal(list.children.length, 1)
   assert.ok(list.children[0].textContent.length > 0, 'the empty state must say something')
   assert.deepEqual(opened, [])
@@ -2154,10 +4124,10 @@ check('holding the focus key does not toggle the box in and out', () => {
 })
 
 check('the leave gesture follows the rebound focus key', () => {
-  fakeWindow.__dshVim.update({ focusKey: 'b' })
+  fakeWindow.__dshVim.update({ focusKey: 'k' })
   fakeDocument.activeElement = editor
   const before = editorBlurs
-  assert.equal(tap('b'), true, 'the new key leaves the empty box too')
+  assert.equal(tap('k'), true, 'the new key leaves the empty box too')
   assert.equal(editorBlurs, before + 1)
   // The old key is only ever a character from here on.
   fakeDocument.activeElement = editor
@@ -2205,9 +4175,9 @@ check('the focus key is rebindable, and cannot collide with the scroll keys', ()
   assert.equal(rejected.error, 'conflict', 'a scroll key must not double as the focus key')
   assert.equal(fakeWindow.__dshVim.settings().focusKey, ' ')
 
-  const applied = fakeWindow.__dshVim.update({ focusKey: 'b' })
-  assert.equal(applied.focusKey, 'b')
-  tap('b')
+  const applied = fakeWindow.__dshVim.update({ focusKey: 'k' })
+  assert.equal(applied.focusKey, 'k')
+  tap('k')
   assert.equal(fakeDocument.activeElement, editor, 'the new key focuses the box')
   fakeDocument.activeElement = body
   tap(' ')
@@ -2224,8 +4194,9 @@ check('the no-auto-focus behaviour can be turned off', () => {
 })
 
 check('the settings page exposes every focus behaviour', () => {
+  const focusLabels = new Set(['escapeBlurs', 'spaceBlurs', 'switchBlurs', 'sendBlurs'].map(expectedLabel))
   const toggles = settingsElements().filter(
-    (e) => Array.isArray(e.props.options) && e.props.options.some((o) => o.value === 'on')
+    (e) => Array.isArray(e.props.options) && e.props.options.some((o) => o.value === 'on') && focusLabels.has(e.props.label)
   )
   assert.equal(toggles.length, 4, 'Escape, the empty box, the switch and the post-send hand-back each get a toggle')
   assert.deepEqual(

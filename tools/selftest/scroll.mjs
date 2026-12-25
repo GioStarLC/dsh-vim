@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { now, frames, clock, el, transcript, sidebar, composer, button, body, editor, modalEditor, editorBlurs, synthKeys, fire, shellFocus, press, stored, fakeWindow, menu, fakeDocument, aimAt, ReactStub, settingsElements, ctx, keydown, keyup, wheel, movePointer, blurWindow, tap, reset, check, step, setMediaReduce, setMenuOnScreen } from './harness.mjs'
-import { armDoubleEnter, renderSendHint, sendHintText, renderComposerTitle, recordTyping } from './helpers.mjs'
+import { armDoubleEnter, renderSendHint, sendHintText, recordTyping } from './helpers.mjs'
 
 check('a press does not teleport: it glides to the target', () => {
   tap('d')
@@ -399,71 +399,6 @@ check('the mode is offered on the settings page and follows the stored value', (
   modeRow.props.onSet('newline')
   assert.equal(fakeWindow.__dshVim.settings().sendMode, 'newline')
   fakeWindow.__dshVim.update({ sendMode: 'host' })
-})
-
-check('the title field stands in the input bar, not under the box', () => {
-  const field = renderComposerTitle()
-  assert.ok(field, 'a title field must be up')
-  assert.equal(field.type, 'input', 'a plain field, so the shell\'s own typing rules apply')
-  assert.equal(field.props['data-role'], 'composerTitle')
-  assert.ok(String(field.props.placeholder).length > 0, 'and it says what it is for')
-  assert.equal(field.props.style.position, undefined, 'the host row places it, not this plugin')
-  assert.equal(
-    (ctx.log.slots['conversation.composer.dock'] ?? []).length,
-    1,
-    'while the dock keeps its single entry: the send hint'
-  )
-})
-
-check('Enter in the title field puts the line at the top of the message box', () => {
-  // A press in the box is the gesture that lets a focus land there untouched;
-  // then the field's own Enter is the one that has to be taken.
-  fire('pointerdown', { type: 'pointerdown', target: editor })
-  shellFocus(editor)
-  const resumed = fakeDocument.execCommand
-  const typing = recordTyping()
-  const field = renderComposerTitle()
-  const input = el({ tag: 'INPUT', value: '先把标题写上' })
-  const ev = {
-    key: 'Enter',
-    target: input,
-    prevented: 0,
-    stopped: 0,
-    preventDefault() {
-      this.prevented += 1
-    },
-    stopPropagation() {
-      this.stopped += 1
-    },
-  }
-  field.props.onKeyDown(ev)
-  fakeDocument.execCommand = resumed
-  assert.equal(ev.prevented, 1, 'Enter belongs to the field, not to a send')
-  assert.equal(ev.stopped, 1, 'and it must not reach the shell')
-  assert.deepEqual(
-    typing.commands,
-    ['insertText', 'insertParagraph', 'insertParagraph'],
-    'the title, then the blank line under it'
-  )
-  assert.equal(
-    typing.text(),
-    '先把标题写上' + String.fromCharCode(10, 10),
-    'the line and the blank line that follows it'
-  )
-  assert.equal(input.value, '', 'the field is cleared once the box took the words')
-})
-
-check('a blank title writes nothing, and Escape clears the field', () => {
-  const field = renderComposerTitle()
-  const resumed = fakeDocument.execCommand
-  const typing = recordTyping()
-  const blank = el({ tag: 'INPUT', value: '   ' })
-  field.props.onKeyDown({ key: 'Enter', target: blank, preventDefault() {}, stopPropagation() {} })
-  fakeDocument.execCommand = resumed
-  assert.equal(typing.commands.length, 0, 'a blank line is not a title')
-  const filled = el({ tag: 'INPUT', value: '写了一半' })
-  field.props.onKeyDown({ key: 'Escape', target: filled, preventDefault() {}, stopPropagation() {} })
-  assert.equal(filled.value, '', 'Escape leaves the field empty')
 })
 
 check('no send hint while Enter still sends', () => {

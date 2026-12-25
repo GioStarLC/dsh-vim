@@ -6,7 +6,7 @@
  */
 import { BOARD } from './board-state.js'
 import { REWRITTEN_FLAG } from './constants.js'
-import { showBoard, toggleBoard } from './app-actions.js'
+import { toggleBoard } from './app-actions.js'
 import { cancelBoardDrag } from './board-gestures.js'
 import { backToToday, closeSeal } from './board-history.js'
 import { closeBoard, closeBoardSettings } from './board-mount.js'
@@ -17,12 +17,13 @@ import { isEditable } from './dom.js'
 import { cancelEntry } from './entry.js'
 import { clearFocusRequest, composerIsEmpty, composerRoot, doubleEnter, doubleEnterSends, focusComposer, handBackAfterSend, inComposer, isActivating, leaveEmptyComposer, menuOpen, noteFocusReturn, noteFocusRequest, sendFromComposer, breakLine } from './focus.js'
 import { MODELPICK, closeModelPick, confirmModelPick, modelPickKeyDown, openModelPick } from './model-picker.js'
-import { cycleEffort } from './models.js'
+import { cycleEffort, flushEffort } from './models.js'
+import { RECENT, closeRecentDocs, openRecentDocs, recentKeyDown } from './recent-docs.js'
 import { serviceOf, taskCtx } from './sessions.js'
 import { repairKeys, settings } from './preferences.js'
 import { anim, directionOf, hold, pickScroller, pointer, resolveTarget, startHold, state, stopAnim, stopHold } from './scroll.js'
 import { currentSessionRunning } from './sessions.js'
-import { PALETTE, closePalette, openPalette, paletteKeyDown } from './task-window.js'
+import { PALETTE, closePalette, implementIsOpen, implementKeyDown, openImplementWindow, openPalette, paletteKeyDown } from './task-window.js'
 
 /**
  * True when this keystroke is a send, and the keyboard should not stay in
@@ -55,6 +56,21 @@ function onSendKey(ev, key) {
   var bare = !chord && !ev.altKey
   if (!chord && !(bare && settings.sendMode === 'host')) return false
   return !composerIsEmpty(composerRoot())
+}
+
+/**
+ * True when this keystroke leaves the message box as a send, whether this
+ * plugin hands the keyboard back afterwards or leaves the key to the host.
+ * @param {KeyboardEvent} ev - the keydown.
+ * @param {string} key - its lower-cased `key`.
+ * @returns {boolean} whether the message is sent by this press.
+ */
+function sendsMessage(ev, key) {
+  if (key !== 'enter' || ev.shiftKey) return false
+  if (!inComposer(ev.target)) return false
+  if (menuOpen()) return false
+  if (ev.ctrlKey || ev.metaKey) return true
+  return !ev.altKey && settings.sendMode === 'host'
 }
 
 /**
@@ -101,6 +117,10 @@ function onKeyDown(ev) {
   if (key !== 'enter') doubleEnter.at = 0
   else if (ev.shiftKey || ev.ctrlKey || ev.altKey || ev.metaKey || !inComposer(ev.target)) doubleEnter.at = 0
 
+  // A level this key showed but has not written yet is written before the
+  // message leaves: the send would otherwise carry the level behind it.
+  if (sendsMessage(ev, key)) flushEffort()
+
   // A send ends the message, and with it the claim on the keyboard. This is
   // asked before the chord bail-out below, which would otherwise hide
   // Ctrl/Cmd+Enter — the host's own send key.
@@ -128,6 +148,17 @@ function onKeyDown(ev) {
     return
   }
 
+  // The implement window is modal the same way: its own fields keep the words
+  // being written, and every other key is routed to the window rather than
+  // reaching the page behind it.
+  if (implementIsOpen()) {
+    if (isEditable(ev.target)) return
+    ev.preventDefault()
+    ev.stopPropagation()
+    implementKeyDown(key, ev)
+    return
+  }
+
   // The model window is the innermost of this plugin's windows: it can be
   // opened from the conversation, from the task window, or from the board's
   // new-conversation sheet, and each of those would otherwise answer first
@@ -148,6 +179,17 @@ function onKeyDown(ev) {
     // Anything it does not claim is swallowed rather than passed on: like
     // the task window, the point of being modal is that a press cannot do
     // two things at once.
+    return
+  }
+
+  // The recent-documents window is modal to the page: its search field keeps
+  // the keys while the caret is in it, and every other press belongs to the
+  // window rather than to the page behind it.
+  if (RECENT.open) {
+    if (isEditable(ev.target)) return
+    ev.preventDefault()
+    ev.stopPropagation()
+    recentKeyDown(ev, key)
     return
   }
 
@@ -383,6 +425,7 @@ function onKeyDown(ev) {
       if (settings.sendMode === 'double') {
         ev.stopPropagation()
         if (doubleEnterSends(ev)) {
+          flushEffort()
           // The line break the first press inserted stays in the draft. The
           // host trims it on send; if a build ever does not, the cost is one
           // trailing blank line, never a lost character.
@@ -443,6 +486,20 @@ function onKeyDown(ev) {
 
   if (key && key === settings.paletteKey) {
     if (openPalette()) ev.preventDefault()
+    return
+  }
+
+  if (key && key === settings.recentKey) {
+    if (!ev.repeat && !BOARD.open && openRecentDocs()) ev.preventDefault()
+    return
+  }
+
+  // Both the quick capture key and the implement key open the same one-screen
+  // needs window on the page: the workspace rail on the left, the add field
+  // and the needs list on the right. The task window keeps its own keys while
+  // it is up, so these only answer on the page.
+  if (key && (key === settings.requireKey || key === settings.implementKey)) {
+    if (!ev.repeat && openImplementWindow()) ev.preventDefault()
     return
   }
 
@@ -526,7 +583,7 @@ function onEscapeBlur(ev) {
   if (ev.ctrlKey || ev.altKey || ev.metaKey || ev.shiftKey) return
   // Either window already answered this Escape in the capture phase, and
   // blurring behind an open window would move the caret for no reason.
-  if (PALETTE.open || MODELPICK.open || BOARD.open) return
+  if (PALETTE.open || MODELPICK.open || RECENT.open || BOARD.open || implementIsOpen()) return
   var active = document.activeElement
   if (!isEditable(active)) return
   if (currentSessionRunning()) return
@@ -649,9 +706,11 @@ function dismissOutsidePress(ev) {
   }
   if (PALETTE.open && !pressMissesWindow(PALETTE.host, target)) return
   if (MODELPICK.open && !pressMissesWindow(MODELPICK.host, target)) return
+  if (RECENT.open && !pressMissesWindow(RECENT.host, target)) return
   if (BOARD.open && !pressMissesWindow(BOARD.host, target)) return
   if (PALETTE.open) closePalette()
   if (MODELPICK.open) closeModelPick()
+  if (RECENT.open) closeRecentDocs()
   if (BOARD.open && BOARD.mode !== 'page') closeBoard()
 }
 
@@ -736,18 +795,19 @@ function leaveBoardPage() {
 }
 
 /**
- * The way between a conversation and the board: a right press, both ways.
+ * A right press on the conversation opens the task window, the same one `f`
+ * opens.
  *
  * The conversation's own right button is unemployed — the shell keeps its
  * context menus in the sidebar, and the transcript answers a right press
  * with nothing at all — so the one button with no meaning becomes the
- * shortest way back to the board the conversation was entered from. The
- * board's own page, which never used it either, answers the same press the
- * other way round: back to the conversation behind it. Each page is read
- * from its own marked root (the shell marks the conversation's body, and
- * the board page marks itself), and three presses keep the meaning they
- * already have: one some other handler answered first, one in a box being
- * typed into, and one inside a text selection, which is a copy.
+ * shortest way to the window that lists the conversations. The board's own
+ * page, which never used it either, answers the press the way it always did:
+ * back to the conversation behind it. Each page is read from its own marked
+ * root (the shell marks the conversation's body, and the board page marks
+ * itself), and three presses keep the meaning they already have: one some
+ * other handler answered first, one in a box being typed into, and one
+ * inside a text selection, which is a copy.
  * @param {object} ev - the contextmenu event.
  * @returns {void}
  */
@@ -760,7 +820,7 @@ function onContextMenu(ev) {
   if (!boardPage && !target.closest('[data-conversation-content]')) return
   if (isEditable(target)) return
   if (pointInSelection(Number(ev.clientX) || 0, Number(ev.clientY) || 0)) return
-  var taken = boardPage ? leaveBoardPage() : showBoard()
+  var taken = boardPage ? leaveBoardPage() : openPalette()
   // The menu is suppressed only once the press has gone somewhere: a host
   // that cannot move the reader keeps the menu the button has always had.
   if (!taken) return

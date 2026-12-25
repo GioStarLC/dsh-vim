@@ -33,7 +33,7 @@ profile 直接 link 这里，所以这里跑的就是你看的看板。
   再读那一段**，不要从头读。
 - `npm run map` —— 改完代码重新生成；`MAP.md` 不手改。
 - 依赖方向是 DAG：底层 `constants / strings / dom` → `preferences / scroll / sessions /
-  runs / turns / phases` → `focus / toast` → `task-window / model-picker / entry` →
+  runs / turns / tags` → `focus / toast` → `task-window / model-picker / entry` →
   `board-canvas / board-view / board-gestures / board-mount` → `keyboard / app-actions` →
   `activation`。需要反向调用时走 `board-hooks` 或各模块的 `setXxx` 注入，不新增循环 import。
 
@@ -56,4 +56,3 @@ profile 直接 link 这里，所以这里跑的就是你看的看板。
 
 - 日志和一次性探针用完即删，不要在 `.agent/audit`、`.agent/probe` 这类目录里过夜。
 - 需要长期保留的东西放进 `tools/`，不要放 `.agent/`。
-

@@ -449,10 +449,12 @@ function slotTaken(places, heights, widths, x, y) {
  * height every panel is planned at stands in.
  * @returns {object} block key -> height in unzoomed pixels.
  */
-function boardPanelHeights() {
+function boardPanelHeights(painted) {
   var out = Object.create(null)
-  if (!BOARD.stage || typeof BOARD.stage.querySelectorAll !== 'function') return out
-  var painted = BOARD.stage.querySelectorAll('[data-role="workspaceBlock"]')
+  if (!painted) {
+    if (!BOARD.stage || typeof BOARD.stage.querySelectorAll !== 'function') return out
+    painted = BOARD.stage.querySelectorAll('[data-role="workspaceBlock"]')
+  }
   for (var i = 0; i < painted.length; i++) {
     var key = painted[i].getAttribute('data-block')
     var tall = Number(painted[i].offsetHeight) || 0
@@ -470,10 +472,12 @@ function boardPanelHeights() {
  * rather than the one every panel used to be planned at.
  * @returns {object} block key -> width in unzoomed pixels.
  */
-function boardPanelWidths() {
+function boardPanelWidths(painted) {
   var out = Object.create(null)
-  if (!BOARD.stage || typeof BOARD.stage.querySelectorAll !== 'function') return out
-  var painted = BOARD.stage.querySelectorAll('[data-role="workspaceBlock"]')
+  if (!painted) {
+    if (!BOARD.stage || typeof BOARD.stage.querySelectorAll !== 'function') return out
+    painted = BOARD.stage.querySelectorAll('[data-role="workspaceBlock"]')
+  }
   for (var i = 0; i < painted.length; i++) {
     var key = painted[i].getAttribute('data-block')
     var wide = Number(painted[i].offsetWidth) || 0
@@ -722,8 +726,12 @@ function tidyPanels() {
     : null
   var zoom = BOARD.zoom || 1
   var measured = Object.create(null)
-  if (stageRect && typeof stage.querySelectorAll === 'function') {
-    var panels = stage.querySelectorAll('[data-role="workspaceBlock"]')
+  if (stageRect) {
+    var panels = Array.isArray(BOARD.panels)
+      ? BOARD.panels
+      : typeof stage.querySelectorAll === 'function'
+        ? stage.querySelectorAll('[data-role="workspaceBlock"]')
+        : []
     for (var p = 0; p < panels.length; p++) {
       var panelKey = panels[p].getAttribute('data-block')
       var panelRect = panels[p].getBoundingClientRect()
@@ -1127,8 +1135,10 @@ function tidyBoard() {
   var panels = tidyPanels()
   var places = tidyPlaces(panels)
   var batch = []
-  if (typeof BOARD.stage.querySelectorAll === 'function') {
-    var painted = BOARD.stage.querySelectorAll('[data-role="workspaceBlock"]')
+  if (Array.isArray(BOARD.panels) || typeof BOARD.stage.querySelectorAll === 'function') {
+    var painted = Array.isArray(BOARD.panels)
+      ? BOARD.panels
+      : BOARD.stage.querySelectorAll('[data-role="workspaceBlock"]')
     var nodes = Object.create(null)
     for (var p = 0; p < painted.length; p++) {
       var key = painted[p].getAttribute('data-block')

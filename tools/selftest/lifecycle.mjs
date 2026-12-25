@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { now, clock, matches, transcript, sidebar, composer, button, body, editor, listeners, fire, flush, press, stored, fakeStorage, fakeWindow, fakeDocument, settingsElements, keyBindings, choiceButtons, PLACE_LABELS, feed, registry, renames, statusFeed, MODEL, projections, opened, makeCtx, loadBundle, client, cleanup, keydown, movePointer, tap, SHIPPED, expectedLabel, checks, reset, check, checkAsync, step, bumpChecks, setMediaReduce } from './harness.mjs'
-import { seed, ago, rowNodes, stateChip, rightTracks, statusTrack, footerText, renderedRowIds, toastText, seedVisible, CATALOG, FAVORITES, useFavorites, placeChoice, renderedStatuses, elapsedLabel, liveChip, renderedTurns, boardKey } from './helpers.mjs'
+import { seed, ago, rowNodes, stateChip, rightTracks, statusTrack, footerText, renderedRowIds, toastText, seedVisible, CATALOG, FAVORITES, useFavorites, placeChoice, renderedStatuses, elapsedLabel, metaText, elapsedCell, renderedTurns, boardKey } from './helpers.mjs'
 
 check('the popup honours the configured size, spacing and position', () => {
   seed([
@@ -12,8 +12,8 @@ check('the popup honours the configured size, spacing and position', () => {
   const host = body.children[body.children.length - 1]
   const panel = host.children[0]
   assert.equal(panel.style.fontSize, '18px', 'the panel must carry the configured size')
-  assert.equal(panel.style.width, 'min(1000px, 94vw)', 'the width setting must survive the viewport cap')
-  assert.equal(panel.style.maxHeight, '60vh', 'and the height setting is what the list scrolls inside')
+  assert.equal(panel.style.width, 'min(1000px, 94vw)', 'the width setting is the fixed window width')
+  assert.equal(panel.style.height, '60vh', 'and the height setting is the fixed window height')
   assert.equal(host.style.alignItems, 'flex-end', 'a bottom window sits at the bottom')
   assert.equal(panel.style.marginBottom, '14vh', 'a short window keeps the shipped margin')
   assert.equal(rowNodes()[0].style.paddingTop, '11px', 'row spacing is the vertical half of the row padding')
@@ -35,7 +35,7 @@ check('a tall window gives up the margin, not the height', () => {
   tap('f')
   const host = body.children[body.children.length - 1]
   const panel = host.children[0]
-  assert.equal(panel.style.maxHeight, '95vh', 'the height the user asked for is the height it gets')
+  assert.equal(panel.style.height, '95vh', 'the height the user asked for is the height it gets')
   assert.equal(panel.style.marginTop, '3vh', 'and the top margin shrinks so it still fits on screen')
   tap('Escape')
 })
@@ -79,7 +79,10 @@ check('the settings page exposes every binding, plus font size and position', ()
       [expectedLabel('modelLevel')]: 'Tab',
       [expectedLabel('board')]: 'j',
       [expectedLabel('note')]: 'n',
-      [expectedLabel('pin')]: 'i',
+      [expectedLabel('recent')]: 'u',
+      [expectedLabel('pin')]: 'b',
+      [expectedLabel('require')]: 'r',
+      [expectedLabel('implement')]: 'i',
       [expectedLabel('palette')]: 'f',
       [expectedLabel('paletteRename')]: 'r',
       [expectedLabel('paletteUp')]: 'e',
@@ -87,8 +90,12 @@ check('the settings page exposes every binding, plus font size and position', ()
       [expectedLabel('paletteEnter')]: 'o',
       [expectedLabel('paletteStage')]: 's',
       [expectedLabel('paletteArchive')]: 'g',
+      [expectedLabel('palettePin')]: 'p',
+      [expectedLabel('paletteSearch')]: '/',
+      [expectedLabel('paletteNew')]: 'n',
+      [expectedLabel('paletteConfig')]: 'c',
     },
-    'all sixteen rebindable keys must be on the page'
+    'all twenty-three rebindable keys must be on the page'
   )
   // A space is invisible in a box of its own, so the page spells it out.
   const focusBox = elements.find((e) => e.props['aria-label'] === expectedLabel('focusComposer'))
@@ -114,8 +121,8 @@ check('the settings page exposes the window size and spacing sliders', () => {
   assert.equal(width.props.label, expectedLabel('panelWidth'), 'and be named in both languages')
   assert.deepEqual(
     [width.props.min, width.props.max, width.props.step, width.props.value],
-    [480, 1400, 20, 900],
-    'width: 480–1400, shipping at 900'
+    [480, 1400, 20, 680],
+    'width: 480–1400, shipping at 680'
   )
   width.props.onChange(1200)
   assert.equal(fakeWindow.__dshVim.settings().paletteWidth, 1200, 'a drag must apply at once')
@@ -266,6 +273,21 @@ check('reduced motion gets no beat at all', () => {
   tap('Escape')
 })
 
+check('a just-finished conversation is marked as unread on the row until it is opened', () => {
+  seed([{ id: 'done', displayTitle: 'finished while I was away', updatedAt: ago(0.1) }])
+  statusFeed.put('done', { running: false, completionUnread: true })
+  tap('f')
+  const row = () => rowNodes().find((node) => node.__attrs['data-session-id'] === 'done')
+  assert.ok(row(), 'the row is drawn')
+  assert.equal(row().__attrs['data-unread'], 'true', 'a completion nobody has opened marks the row itself')
+  assert.equal(stateChip(row()).__attrs['title'], expectedLabel('statusDoneHint'), 'the chip says it has not been opened')
+  tap('Escape')
+  statusFeed.put('done', { running: false, completionUnread: false })
+  tap('f')
+  assert.equal(row().__attrs['data-unread'], undefined, 'once the conversation has been read the mark is gone')
+  tap('Escape')
+})
+
 check('only the just-finished chip beats', () => {
   seed([
     { id: 'done', displayTitle: 'finished', updatedAt: ago(0.5) },
@@ -373,16 +395,17 @@ check('a running row shows how long it has been going', () => {
   tap('f')
   assert.deepEqual(
     renderedStatuses(),
-    [[liveChip('statusRunning', 1)], []],
-    'the clock rides inside the state chip, and an idle row carries neither'
+    [[expectedLabel('statusRunning')], []],
+    'the state chip stays the bare status word, and an idle row carries neither'
   )
+  assert.equal(metaText(rowNodes()[0]), elapsedCell(1), 'the duration rides in the time column')
   // The turn count is still out when the window opens, and the repaint that
   // settles it rebuilds the list — its own behaviour, and not the tick's. Let it
   // land first, so what follows is testing the tick and nothing else.
   clock.advance(2000)
   const chip = stateChip(rowNodes()[0])
   assert.ok(chip, 'the running row carries a state chip')
-  assert.equal(chip.getAttribute('title'), expectedLabel('elapsedFor') + ' ' + elapsedLabel(1))
+  assert.equal(chip.getAttribute('title'), expectedLabel('statusRunning'), 'the chip title is the state alone')
   assert.equal(
     fakeWindow.__dshVim.palette().rows[0].since > 0,
     true,
@@ -392,10 +415,11 @@ check('a running row shows how long it has been going', () => {
   // selection, nor under a half-typed rename.
   clock.advance(60 * 1000)
   assert.equal(
-    chip.textContent,
-    liveChip('statusRunning', 2),
-    'the chip ticks while the window is open'
+    metaText(rowNodes()[0]),
+    elapsedCell(2),
+    'the time column ticks while the window is open'
   )
+  assert.equal(chip.textContent, expectedLabel('statusRunning'), 'while the chip stays the bare state')
   assert.equal(
     stateChip(rowNodes()[0]),
     chip,
@@ -439,7 +463,7 @@ check('a new turn starts its clock over', () => {
   tap('Escape')
 })
 
-check('the columns on the right line up down the list', () => {
+checkAsync('the columns on the right line up down the list', async () => {
   projections.put('sessionStats', { turns: 13 })
   // Ids and stamps of their own: the turn-count cache is keyed by session and
   // updatedAt, and a check that reuses another's would inherit its count.
@@ -447,16 +471,16 @@ check('the columns on the right line up down the list', () => {
     { id: 'col-a', displayTitle: 'a', updatedAt: ago(10) },
     { id: 'col-b', displayTitle: 'b', updatedAt: ago(11) },
   ])
-  // One row with a clock in its state chip, one with a settlement reminder:
-  // two chips of different widths, in one column.
+  // One row running, one with a settlement reminder: two chips of different
+  // widths, in one column. The running row's duration lives in its time cell,
+  // not the chip, so the chip is the narrower of the two.
   statusFeed.put('col-a', { running: false })
   statusFeed.put('col-a', { running: true })
   statusFeed.put('col-b', { running: false, completionUnread: true })
-  // A minute in, so the clocked chip actually carries a duration: at minute
-  // resolution a fresh turn shows the plain state, and the two chips would be
-  // the same width for a reason this check is not about.
+  // A minute in, so the running row's time cell actually carries a duration.
   clock.advance(60 * 1000)
   tap('f')
+  await flush()
   const rows = rowNodes()
   assert.equal(
     rows[1].style.gridTemplateColumns,
@@ -466,8 +490,8 @@ check('the columns on the right line up down the list', () => {
   const tracks = rightTracks(rows[0])
   assert.match(
     tracks.join(' '),
-    /^\d+px \d+px \d+px$/,
-    'stage, turns and time are sized once for the list, not per row'
+    /^\d+px \d+px \d+px \d+px$/,
+    'tags, turns, time and actions are sized once for the list, not per row'
   )
   const chips = rows.map((row) => stateChip(row))
   // The settled row leads the list now, because it is the one waiting on the
@@ -477,15 +501,16 @@ check('the columns on the right line up down the list', () => {
   const settled = fakeWindow.__dshVim.palette().rows.findIndex((r) => r.id === 'col-b')
   assert.ok(running >= 0 && settled >= 0, 'both conversations are on the list')
   assert.ok(
-    chips[settled].scrollWidth < chips[running].scrollWidth,
-    'the settled row has the narrower chip'
+    chips[settled].scrollWidth > chips[running].scrollWidth,
+    'the settled row has the wider chip, and the running chip stays the bare word'
   )
+  const widest = Math.max(chips[0].scrollWidth, chips[1].scrollWidth)
   // The state gutter leads the row, so it is the first track in the template —
   // and it is fitted to the widest state on screen, which is what keeps every
   // name starting at the same x.
   assert.equal(
     statusTrack(rows[0]),
-    chips[running].scrollWidth + 'px',
+    widest + 'px',
     'the state gutter is as wide as the widest state on screen'
   )
   assert.equal(statusTrack(rows[1]), statusTrack(rows[0]), 'and it is shared by every row')
@@ -494,11 +519,11 @@ check('the columns on the right line up down the list', () => {
   }
   const turns = rows[0].children.find((c) => c.style.opacity === '0.38')
   assert.ok(turns, 'the turn count is on the row')
-  assert.equal(turns.style.gridColumn, '4', 'in its own column, right of the state')
+  assert.equal(turns.style.gridColumn, '5', 'in its own column, after the tags')
   assert.equal(turns.style.justifySelf, 'end', 'the turn count is right aligned')
   const meta = rows[0].children.find((c) => c.style.opacity === '0.5')
   assert.ok(meta, 'the time is on the row')
-  assert.equal(meta.style.gridColumn, '5', 'and the time is the last column')
+  assert.equal(meta.style.gridColumn, '6', 'and the time is the last column')
   assert.equal(meta.style.justifySelf, 'end', 'and the time is right aligned')
   // Measured cells must not wrap: a cell that wrapped would report the width it
   // wrapped into, and the column would be fitted to that instead of its text —
@@ -578,8 +603,8 @@ check('the footer advertises the switch key', () => {
   )
   fakeWindow.__dshVim.update({ paletteEnterKey: 'k' })
   assert.ok(footerText().includes('f/k/Enter'), 'a rebound key is shown alongside Enter')
-  fakeWindow.__dshVim.update({ paletteKey: 'p' })
-  assert.ok(footerText().includes('p/k/Enter'), 'and a rebound open key is shown as well')
+  fakeWindow.__dshVim.update({ paletteKey: 'x' })
+  assert.ok(footerText().includes('x/k/Enter'), 'and a rebound open key is shown as well')
   tap('Escape')
 })
 
@@ -592,60 +617,65 @@ check('the switch key cannot share a key with the rest of its group', () => {
   assert.equal(fakeWindow.__dshVim.settings().downKey, 'o')
 })
 
-check('turn counts appear after the window is already open', () => {
+checkAsync('turn counts appear after the window is already open', async () => {
   seed([
     { id: 'a', displayTitle: 'a', updatedAt: ago(1) },
     { id: 'b', displayTitle: 'b', updatedAt: ago(2) },
   ])
   tap('f')
+  const first = rowNodes()[0]
+  const pendingCell = first.children.find((c) => c.style.opacity === '0.38')
+  assert.ok(pendingCell, 'a turn cell is drawn before its count arrives')
+  assert.equal(pendingCell.textContent, '', 'and stays empty while the read is out')
+  const before = first.style.gridTemplateColumns
+  assert.notEqual(rightTracks(first)[2], '0px', 'the turn column is reserved before the count arrives')
   assert.deepEqual(renderedTurns(), [null, null], 'the window opens without waiting for a count')
   // The count lands later, exactly as the shell serves it.
   projections.put('sessionStats', { turns: 13 })
+  await flush()
   assert.deepEqual(
     renderedTurns(),
     [13 + ' ' + expectedLabel('turnUnit'), 13 + ' ' + expectedLabel('turnUnit')],
     'a count paints itself in once it arrives'
   )
+  assert.equal(
+    rowNodes()[0].style.gridTemplateColumns,
+    before,
+    'and fills the reserved column instead of re-fitting the row'
+  )
   assert.equal(fakeWindow.__dshVim.palette().rows[0].turns, 13)
   tap('Escape')
 })
 
-check('peeking never retains a session as the main view', () => {
+check('peeking reads projections without retaining a session', () => {
   seed([{ id: 'mv', displayTitle: 'a', updatedAt: ago(3) }])
   tap('f')
   projections.put('sessionStats', { turns: 4 })
   tap('Escape')
-  // Retaining as mainView would clear the completion reminder in
-  // uiSession.reconcileStatus(), wiping the "just done" badge off every row.
-  assert.ok(projections.sources.length > 0, 'the plugin must retain scopes to read projections')
-  for (const source of projections.sources) {
-    assert.notEqual(source, 'mainView', `peeked as "${source}": that marks the conversation read`)
-  }
+  // The old read retained a session scope (and, when that API was misused,
+  // leaked one per row). The host's passive projection read answers the same
+  // question without opening the conversation at all.
+  assert.ok(projections.requested.includes('mv'), 'the count is read through the host projection read')
 })
 
-check('a peeked scope is released whatever happens', () => {
+check('closing the window cancels the host projection read', () => {
   seed([
     { id: 'rel1', displayTitle: 'a', updatedAt: ago(4) },
     { id: 'rel2', displayTitle: 'b', updatedAt: ago(5) },
   ])
   tap('f')
-  projections.put('sessionStats', { turns: 2 })
-  assert.deepEqual([...projections.live], [], 'a settled peek must not hold its scope')
-
-  // Closing mid-flight must let the held reference go too.
+  assert.deepEqual(projections.requested.slice().sort(), ['rel1', 'rel2'], 'the rows asked the host')
+  assert.equal(projections.aborted.length, 0, 'nothing is cancelled while the window is up')
   tap('Escape')
-  projections.values.delete('sessionStats')
-  seed([{ id: 'rel3', displayTitle: 'c', updatedAt: ago(6) }])
-  tap('f')
-  assert.deepEqual([...projections.live], ['rel3'], 'the unsettled peek is still held')
-  tap('Escape')
-  assert.deepEqual([...projections.live], [], 'closing the window releases it')
+  assert.deepEqual(projections.aborted.slice().sort(), ['rel1', 'rel2'], 'closing aborts the reads')
+  assert.deepEqual(projections.pending, [], 'nothing is left waiting behind the window')
 })
 
-check('a count is re-read once the conversation moves on', () => {
+checkAsync('a count is re-read once the conversation moves on', async () => {
   seed([{ id: 'fresh', displayTitle: 'a', updatedAt: ago(7) }])
   projections.put('sessionStats', { turns: 13 })
   tap('f')
+  await flush()
   assert.equal(fakeWindow.__dshVim.palette().rows[0].turns, 13)
   tap('Escape')
 
@@ -659,13 +689,14 @@ check('a count is re-read once the conversation moves on', () => {
   tap('Escape')
 })
 
-check('a host with no projection source just shows no count', () => {
+check('a host that never answers shows no count', () => {
   seed([{ id: 'none', displayTitle: 'a', updatedAt: ago(8) }])
   tap('f')
   clock.advance(2000)
   assert.deepEqual(renderedTurns(), [null], 'no count is better than a wrong one')
   assert.equal(fakeWindow.__dshVim.palette().open, true, 'and the window still works')
-  assert.deepEqual([...projections.live], [], 'a source that never answers must not hold a scope')
+  assert.deepEqual(projections.requested, ['none'], 'it asked the host once and let the wait expire')
+  assert.deepEqual(projections.aborted, ['none'], 'the expired wait is cancelled on the host')
   tap('Escape')
 })
 
@@ -974,9 +1005,10 @@ step(async () => {
   clock.advance(60 * 1000)
   assert.deepEqual(
     renderedStatuses(),
-    [[liveChip('statusRunning', 1)]],
-    'once the turn passes a minute the duration appears'
+    [[expectedLabel('statusRunning')]],
+    'the state chip stays the bare state'
   )
+  assert.equal(metaText(rowNodes()[0]), elapsedCell(1), 'once the turn passes a minute the time column shows the duration')
   tap('Escape')
   ctx6.log.cleanups[0]()
   bumpChecks()
@@ -1050,8 +1082,8 @@ step(async () => {
   assert.ok(row, 'the conversation must still be listed')
   assert.equal(row.since, written.long, 'the rebuilt client keeps the clock it had')
   assert.ok(
-    renderedStatuses()[0][0].startsWith(expectedLabel('statusRunning') + ' · '),
-    'and the row shows the clock again, not just the bare state'
+    renderedStatuses()[0][0] === expectedLabel('statusRunning') && metaText(rowNodes()[0]) === elapsedCell(1),
+    'and the row shows the clock again in its time column'
   )
   fakeWindow.__dshVim.palette(false)
   bumpChecks()
@@ -1166,11 +1198,6 @@ step(async () => {
     0,
     'a second mount must not add a second copy of the hint to the dock'
   )
-  assert.equal(
-    (ctxB.log.slots['conversation.input.left'] ?? []).length,
-    0,
-    'nor a second title field to the input bar'
-  )
   bumpChecks()
   console.log('  ok  the composer dock is contributed once, however often the plugin mounts')
 }
@@ -1182,26 +1209,21 @@ step(async () => {
   fakeStorage.clear()
   feed.clear()
   fakeStorage.setItem(
-    'dsh-vim/phases/v1',
-    JSON.stringify({ kept: 'check', stale: 'a-stage-from-another-vocabulary' })
+    'dsh-vim/tags/v1',
+    JSON.stringify({
+      v: 1,
+      tags: [{ id: 'main', name: '主线', color: '#a78bfa' }],
+      sessions: { kept: ['main', 'ghost'], stale: ['ghost'] },
+    })
   )
-  const stageFirst = await loadBundle('?stage=1')
-  const stageCtx = makeCtx()
-  stageFirst.apply(stageCtx)
-  assert.equal(fakeWindow.__dshVim.phase('kept'), 'check', 'a known stage is carried over')
-  assert.equal(
-    fakeWindow.__dshVim.phase('stale'),
-    '',
-    'a stage this build cannot label is dropped at load, not shown as one'
-  )
-  assert.deepEqual(
-    JSON.parse(fakeStorage.getItem('dsh-vim/phases/v1') || '{}'),
-    { kept: 'check' },
-    'and the store is rewritten without it'
-  )
-  stageCtx.log.cleanups[0]()
+  const tagFirst = await loadBundle('?tags=1')
+  const tagCtx = makeCtx()
+  tagFirst.apply(tagCtx)
+  assert.deepEqual(fakeWindow.__dshVim.tags('kept'), ['main'], 'a known tag assignment is carried over')
+  assert.deepEqual(fakeWindow.__dshVim.tags('stale'), [], 'assignments of unknown tags are dropped at load')
+  tagCtx.log.cleanups[0]()
   bumpChecks()
-  console.log('  ok  stages are carried across a reload, and unknown ones are dropped')
+  console.log('  ok  tags are carried across a reload, and unknown ids are dropped')
 }
 })
 
