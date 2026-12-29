@@ -2,7 +2,7 @@
 
 由 `npm run map` 生成，不要手改。找一个功能的入口：先在这里按名字查到文件与行号，再读那一段。
 
-源码：`src/client/`，40 个文件，866 个顶层函数。
+源码：`src/client/`，40 个文件，868 个顶层函数。
 
 | 文件 | 行 | 函数 | 上方注释 |
 |---|---:|---|---|
@@ -670,177 +670,177 @@
 | src/client/task-window.js | 124 | scheduleTurnDrain | Open the next slot of turn-count peeks a beat later. |
 | src/client/task-window.js | 144 | paintLandedTurns | Paint the turn counts that just landed, without rebuilding the list. |
 | src/client/task-window.js | 164 | cancelPeeks | Drop every queued and in-flight turn read. |
-| src/client/task-window.js | 1298 | sizePanel | Fit the panel to the configured size. |
-| src/client/task-window.js | 1311 | placementMargin | How far the panel is held off the edge it is parked against. |
-| src/client/task-window.js | 1323 | placePanel | Park the panel according to the configured position. The one place that |
-| src/client/task-window.js | 1352 | tickClocks | Repaint the live chips, in place. |
-| src/client/task-window.js | 1381 | clockDelay | Milliseconds until the next whole minute of the oldest clock given. |
-| src/client/task-window.js | 1392 | startClock | Start the tick that keeps the clocks on screen honest. |
-| src/client/task-window.js | 1403 | stopClock | Stop the tick: the window closed, or nothing on screen is running. |
-| src/client/task-window.js | 1441 | donePulseAmount | How far into the beat `progress` (0..1) is, as a 0..1 swell. |
-| src/client/task-window.js | 1455 | paintDonePulse | Paint the beat on every "just finished" chip on screen. |
-| src/client/task-window.js | 1471 | tickDonePulse | One frame of the beat; schedules the next, or puts the chips back. |
-| src/client/task-window.js | 1495 | startDonePulse | Start the beat, unless there is nothing to point at or the OS asked for |
-| src/client/task-window.js | 1503 | stopDonePulse | Cancel the beat and put every chip it touched back. |
-| src/client/task-window.js | 1518 | relativeTime | Coarse "how long ago" for a row. Deliberately four buckets, so a list |
-| src/client/task-window.js | 1529 | paletteHint | Footer hint, rebuilt from the live bindings and the current depth. |
-| src/client/task-window.js | 1604 | paletteHeadline | The one line above the list: what is on the reader's plate right now. |
-| src/client/task-window.js | 1631 | firstOwedIndex | Where the selection opens: the first thing waiting on the reader, else |
-| src/client/task-window.js | 1677 | paletteBlocks | Split the pool into the attention blocks and the browsing blocks. |
-| src/client/task-window.js | 1754 | waitedSince | How long a conversation has been waiting on the reader, as a stamp. |
-| src/client/task-window.js | 1773 | revealMore | Reveal one more batch of older conversations. |
-| src/client/task-window.js | 1802 | workspaceVisibleRows | The rows one workspace shows: today's shown conversations plus the one on |
-| src/client/task-window.js | 1820 | idSet | Build an id lookup set. |
-| src/client/task-window.js | 1836 | rowInView | Whether one conversation belongs in the current view: restore shows the |
-| src/client/task-window.js | 1848 | workspaceAttentionInfo | What a workspace heading says about the work inside it: waiting first, |
-| src/client/task-window.js | 1867 | workspaceGroupOfRow | The movable workspace group a conversation belongs to, or null. |
-| src/client/task-window.js | 1879 | readHiddenWorkspaces | Read the persisted workspace visibility filter. |
-| src/client/task-window.js | 1901 | persistHiddenWorkspaces | Persist the workspace visibility filter. |
-| src/client/task-window.js | 1910 | workspaceHidden | Whether one workspace group is hidden by the reader's filter. |
-| src/client/task-window.js | 1932 | workspaceSessionIds | The session ids a workspace holds now, as the snapshot a hide remembers. |
-| src/client/task-window.js | 1943 | hereIdNow | The id of the conversation currently on screen, or ''. |
-| src/client/task-window.js | 1956 | rowSearchable | Whether search can reach one conversation: hidden rows and older history |
-| src/client/task-window.js | 1969 | rowVisibleLegacy | Whether one row enters the recency fallback's pool: hidden rows leave, and |
-| src/client/task-window.js | 1976 | hideSessionRow | Hide one conversation from the list until it has new content. |
-| src/client/task-window.js | 1986 | touchSessionActivity | Record local activity on one conversation so it counts as today's content. |
-| src/client/task-window.js | 1998 | refreshVisibilityPools | Rebuild the pool, the search pool and the workspace groups from the feed |
-| src/client/task-window.js | 2029 | paletteQuery | The lower-cased search needle, or '' when the search box is empty. |
-| src/client/task-window.js | 2034 | titleMatches | Whether a conversation's title matches the search needle. |
-| src/client/task-window.js | 2039 | focusPaletteSearch | Move the caret into the search box. |
-| src/client/task-window.js | 2046 | clearPaletteQuery | Clear the search text and restore the full list. |
-| src/client/task-window.js | 2057 | refreshViewHoldingSelection | Rebuild the rows after a view-only change (search or filter), keeping the |
-| src/client/task-window.js | 2077 | toggleWorkspaceFilter | Toggle one workspace between shown and hidden, and re-filter. |
-| src/client/task-window.js | 2088 | configurableWorkspaces | The workspaces the configuration window lists, in their host order. |
-| src/client/task-window.js | 2099 | configQuery | The lower-cased configuration search needle, or '' when empty. |
-| src/client/task-window.js | 2104 | configMatchedWorkspaces | The configuration rows matching the current search, in host order. |
-| src/client/task-window.js | 2119 | setConfigVisibility | Check or uncheck every workspace row the configuration window currently |
-| src/client/task-window.js | 2142 | buildConfigMove | One bordered square button of the configuration window. |
-| src/client/task-window.js | 2163 | renderConfig | Redraw the configuration window's workspace list. |
-| src/client/task-window.js | 2225 | setConfigStatus | Put a transient sentence in the configuration window's status line. |
-| src/client/task-window.js | 2230 | clearConfigDropMark | Clear the insertion marker drawn while a configuration row is dragged. |
-| src/client/task-window.js | 2240 | markConfigDrop | Mark one configuration row as the place the dragged row will land. |
-| src/client/task-window.js | 2263 | wireConfigDrag | Wire pointer drag reordering onto one configuration row. |
-| src/client/task-window.js | 2315 | dropConfigWorkspace | Move a workspace to the position a drop picked, using one host call. |
-| src/client/task-window.js | 2332 | openPaletteConfig | Open the separate configuration window over the task window. |
-| src/client/task-window.js | 2487 | closePaletteConfig | Close the configuration window, leaving the task window open. |
-| src/client/task-window.js | 2496 | closedRequirements | The needs popup's closed shape. |
-| src/client/task-window.js | 2520 | requirementEditorRows | How many lines a needs field needs for what it holds. |
-| src/client/task-window.js | 2540 | requirementEditorMeasured | Measure what a needs field's contents actually need vertically, or 0 when |
-| src/client/task-window.js | 2560 | fitRequirementEditor | Size one needs field to its contents vertically, keeping its width. |
-| src/client/task-window.js | 2578 | buildRequirementsPane | Build the needs pane of the implement window: the add field, the list and |
-| src/client/task-window.js | 2701 | groupRequirements | Split the stored points into the two groups the popup shows: open points |
-| src/client/task-window.js | 2712 | pendingRequirementCount | How many open points one workspace still has. |
-| src/client/task-window.js | 2717 | renderRequirements | Paint the needs list, footer notice and start button from state. |
-| src/client/task-window.js | 2822 | shortRequirementText | Trim a point's words to a short one-line form for the footer. |
-| src/client/task-window.js | 2832 | buildRequirementSection | One group heading in the needs list. |
-| src/client/task-window.js | 2848 | buildRequirementRow | One point's row in the needs popup. |
-| src/client/task-window.js | 2979 | wireRequirementDrag | Wire the drag that carries one open point onto a workspace row in the rail. |
-| src/client/task-window.js | 3000 | clearImplementDropMark | Clear the highlight drawn on the workspace row a drag hovers over. |
-| src/client/task-window.js | 3010 | markImplementDrop | Highlight one workspace row as the place the dragged point will land. |
-| src/client/task-window.js | 3027 | dropRequirementOnWorkspace | Move a dragged point into the workspace row it was dropped on. |
-| src/client/task-window.js | 3049 | deleteRequirementRow | Drop one point and keep what it takes to put it back. |
-| src/client/task-window.js | 3069 | undoRequirementRemoval | Put the last removed point back where it stood. |
-| src/client/task-window.js | 3087 | moveRequirementActive | Move the popup's keyboard cursor through the displayed list. |
-| src/client/task-window.js | 3103 | activeRequirement | The point the popup's keyboard cursor stands on, if any. |
-| src/client/task-window.js | 3115 | requirementsKeyDown | Answer the popup's own navigation keys. |
-| src/client/task-window.js | 3176 | buildRequirementEditorRow | One point's row while it is being edited: the growing field and the two |
-| src/client/task-window.js | 3267 | beginRequirementEdit | Open the inline editor for one point. |
-| src/client/task-window.js | 3284 | cancelRequirementEdit | Leave the inline editor without touching the stored point. |
-| src/client/task-window.js | 3300 | commitRequirementEdit | Write the inline editor's words back to the stored point. |
-| src/client/task-window.js | 3346 | toggleRequirementSelection | Tick or untick one point for the next new conversation. |
-| src/client/task-window.js | 3361 | toggleRequirementSelectAll | Tick every open point of the current workspace, or clear them all when |
-| src/client/task-window.js | 3384 | submitRequirementInput | Take the input's text as one new point. |
-| src/client/task-window.js | 3409 | pickedRequirementItems | The open points ticked in the needs popup, in list order. |
-| src/client/task-window.js | 3424 | startRequirementsSession | Open a new conversation in the workspace with the ticked points as its |
-| src/client/task-window.js | 3501 | beginContinueRequirements | Ask where the ticked points should continue: a real workspace's existing |
-| src/client/task-window.js | 3533 | requirementWorkspaces | The workspaces a need can be filed under: the inbox first, then workspaces in sidebar order. |
-| src/client/task-window.js | 3548 | closedImplementPick | The implement window's closed shape. |
-| src/client/task-window.js | 3556 | implementTargetWorkspaces | Real workspaces a conversation can be started in, in sidebar order. |
-| src/client/task-window.js | 3567 | implementIsOpen | Whether the implement window is up. |
-| src/client/task-window.js | 3577 | openImplementWindow | Open the implement window: the workspace rail on the left (the inbox |
-| src/client/task-window.js | 3692 | closeImplementWindow | Close the implement window and its needs pane. |
-| src/client/task-window.js | 3710 | buildImplementWorkspaceRow | One workspace row of the implement window's rail. |
-| src/client/task-window.js | 3766 | renderImplementWindow | Paint the whole implement window: the rail and, beside it, the needs. |
-| src/client/task-window.js | 3780 | implementTargetSessions | One workspace's conversations that a need can continue in, in the sidebar's |
-| src/client/task-window.js | 3827 | buildImplementSessionRow | One conversation row of the rail while choosing where needs continue. |
-| src/client/task-window.js | 3852 | renderImplementRail | Paint the rail: workspaces, or conversations while choosing a target. |
-| src/client/task-window.js | 3882 | selectImplementWorkspace | Show one workspace's needs in the right pane, without leaving the window. |
-| src/client/task-window.js | 3904 | moveImplementRail | Step the rail's highlight through the workspaces, stopping at both ends. |
-| src/client/task-window.js | 3924 | enterImplementPick | Move the focus into the needs list of the workspace the rail points at. |
-| src/client/task-window.js | 3936 | leaveImplementPick | Move the focus back to the workspace rail (left). |
-| src/client/task-window.js | 3954 | focusImplementInput | Focus the add field, so typing writes into it. |
-| src/client/task-window.js | 3965 | leaveImplementInput | Leave the add field for the workspace rail (Space on an empty field). |
-| src/client/task-window.js | 3981 | chooseImplementWorkspace | Act on a workspace row: switch the needs pane to it, or (choosing a target |
-| src/client/task-window.js | 3998 | enterImplementSessionTarget | Turn the rail into one workspace's conversations so the reader can pick |
-| src/client/task-window.js | 4029 | chooseImplementSession | Continue the pending needs in one existing conversation: the ticked points |
-| src/client/task-window.js | 4055 | moveImplementTarget | Step the target highlight through the real workspaces, stopping at both ends. |
-| src/client/task-window.js | 4069 | handleImplementTargetKey | Answer keys while the window waits for the inbox needs' target workspace. |
-| src/client/task-window.js | 4093 | cancelImplementTarget | Leave the target choice, back on the inbox needs as they were. |
-| src/client/task-window.js | 4129 | startImplementFromInbox | Start a conversation for inbox needs in the workspace the reader picked. |
-| src/client/task-window.js | 4194 | implementKeyDown | Answer the implement window's keys: the target choice's while it waits for |
-| src/client/task-window.js | 4232 | closedTags | The tags popup's closed shape. |
-| src/client/task-window.js | 4237 | nextTagColor | A colour not worn by any current tag, else the next one in the palette. |
-| src/client/task-window.js | 4254 | openTagsWindow | Open the tags popup for one conversation or workspace, over the task window. |
-| src/client/task-window.js | 4347 | closeTagsWindow | Close the tags popup, leaving the task window open. |
-| src/client/task-window.js | 4356 | renderTags | Paint the tags popup from state. |
-| src/client/task-window.js | 4379 | paintTagOption | Paint one picker chip to match whether its tag sits on the conversation. |
-| src/client/task-window.js | 4390 | renderTagPicker | The picker: every tag as a chip that toggles on the conversation. |
-| src/client/task-window.js | 4441 | buildColorSwatches | A row of colour dots; the picked one wears a light ring. |
-| src/client/task-window.js | 4466 | buildTagCreate | The new-tag form: a name field, Add, and the colour picker. |
-| src/client/task-window.js | 4521 | submitTagDraft | Take the new-tag form's name and colour as one new tag. |
-| src/client/task-window.js | 4542 | renderTagManage | The manage view: rename, recolour or delete every tag. |
-| src/client/task-window.js | 4562 | buildTagManageRow | One tag's row in the manage view. |
-| src/client/task-window.js | 4588 | commit | var settled = false |
-| src/client/task-window.js | 4665 | createSessionInPalette | Start a new conversation in the selected row's workspace (or the first |
-| src/client/task-window.js | 4725 | forkSessionRow | Fork one conversation through the host, and leave the branch in the list. |
-| src/client/task-window.js | 4781 | moveWorkspaceByKey | Move one workspace one place up or down through the host's own order. |
-| src/client/task-window.js | 4810 | requestWorkspaceMove | Ask the host to place one workspace before another, keeping the window and |
-| src/client/task-window.js | 4828 | workspaceErrorReason | A short reason from whatever the host rejected a workspace change with. |
-| src/client/task-window.js | 4839 | requestWorkspaceAdd | Ask the host's directory picker for a folder and add it as a workspace. |
-| src/client/task-window.js | 4876 | requestWorkspaceDelete | Delete one workspace through the host, once the reader confirmed it. |
-| src/client/task-window.js | 4911 | paletteSections | The blocks to draw, in order, each with its header. |
-| src/client/task-window.js | 4942 | keep | if (needle) { |
-| src/client/task-window.js | 5013 | rebuildRows | Rebuild `rows` and `sections` from the two blocks. |
-| src/client/task-window.js | 5043 | rowColumns | The row grid: the state chip, the name, and the metadata — tag, stage, |
-| src/client/task-window.js | 5053 | nameColumnMax | The widest the conversation title track may grow before it ellipsises, |
-| src/client/task-window.js | 5063 | columnOf | The grid column one cell belongs to, on this repaint. |
-| src/client/task-window.js | 5073 | widestCell | The widest content width among one column's cells. |
-| src/client/task-window.js | 5099 | fitColumns | Give every row the same tracks, sized to what is actually on screen. |
-| src/client/task-window.js | 5127 | turnsColumnFloor | The narrowest the turn-count column may be. |
-| src/client/task-window.js | 5148 | scheduleFit | Measure the columns again, on the next frame. |
-| src/client/task-window.js | 5162 | cancelScheduledFit | Drop a column re-fit that was waiting for the next frame. |
-| src/client/task-window.js | 5178 | buildRow | One list row. Clicking it switches, so the window is not keyboard-only. |
-| src/client/task-window.js | 5383 | paintRowSelection | Put one row into the selected or resting look. |
-| src/client/task-window.js | 5426 | buildRowAction | One small icon button in the row's action cell. The press is stopped so it |
-| src/client/task-window.js | 5469 | buildRenameInput | The name box that replaces a row's title while it is being renamed. |
-| src/client/task-window.js | 5505 | focusRename | Put the caret in the name box, with the whole name selected the first time |
-| src/client/task-window.js | 5529 | beginRename | Start renaming the selected conversation. |
-| src/client/task-window.js | 5538 | cancelRename | Drop the edit and repaint the row as it was. |
-| src/client/task-window.js | 5552 | commitRename | Hand the typed name to the host. |
-| src/client/task-window.js | 5588 | archiveSelected | Archive the selected row, with the footer saying what happened. |
-| src/client/task-window.js | 5599 | archiveRow | Archive one conversation through the host, by id. |
-| src/client/task-window.js | 5621 | togglePinSelected | Toggle the host pin on the selected row. |
-| src/client/task-window.js | 5641 | setPaletteNotice | Say something in the footer. The next repaint restores the hint, so a |
-| src/client/task-window.js | 5656 | resetPaintScratch | Put this repaint's measurements away, ready for the next one. |
-| src/client/task-window.js | 5688 | rowTagSignature | One row's tags, flattened for the paint signature. |
-| src/client/task-window.js | 5695 | paletteSignature | } |
-| src/client/task-window.js | 5732 | paintRestoreButton | Paint the header's restore / back-to-today toggle from the visibility store. |
-| src/client/task-window.js | 5750 | renderPalette | Repaint the list from `PALETTE.sections`; cheap enough at this size. |
-| src/client/task-window.js | 5821 | moreReachable | Whether the "More" seat has anything left to give. |
-| src/client/task-window.js | 5839 | buildSectionHeader | One block heading. It is not selectable and not a row: it names the block |
-| src/client/task-window.js | 5974 | buildFolderIcon | The host sidebar's own closed-folder icon: the same 16px artwork, 1px |
-| src/client/task-window.js | 6012 | buildWorkspaceTagButton | The workspace heading's tag control: the workspace's chips when it has |
-| src/client/task-window.js | 6062 | scrollSelectionIntoView | Keep the cursor visible when the list is longer than the panel. |
-| src/client/task-window.js | 6076 | moreHeadingNode | The "More" heading element currently on screen, or null. |
-| src/client/task-window.js | 6102 | refreshPalette | Re-read both feeds, holding the selection on the same conversation and |
-| src/client/task-window.js | 6162 | selectedRow | The conversation under the cursor, or null when the cursor is standing on |
-| src/client/task-window.js | 6178 | moreSeatAt | Where the "More" seat stands in the row order, as a row index. |
-| src/client/task-window.js | 6202 | moveSelection | Move the selection, wrapping at both ends. |
-| src/client/task-window.js | 6245 | paintSelection | Move the highlight to wherever the cursor now stands, in place. |
-| src/client/task-window.js | 6290 | activateSelection | Act on whatever the selection is standing on. |
-| src/client/task-window.js | 6302 | openPalette | Mount the window and read the feed. Rolling state is torn down first: |
-| src/client/task-window.js | 6541 | closePalette | Unmount the window and drop every feed subscription. |
-| src/client/task-window.js | 6615 | paletteKeyDown | Route one keystroke to the open window. |
+| src/client/task-window.js | 1299 | sizePanel | Fit the panel to the configured size. |
+| src/client/task-window.js | 1312 | placementMargin | How far the panel is held off the edge it is parked against. |
+| src/client/task-window.js | 1324 | placePanel | Park the panel according to the configured position. The one place that |
+| src/client/task-window.js | 1353 | tickClocks | Repaint the live chips, in place. |
+| src/client/task-window.js | 1382 | clockDelay | Milliseconds until the next whole minute of the oldest clock given. |
+| src/client/task-window.js | 1393 | startClock | Start the tick that keeps the clocks on screen honest. |
+| src/client/task-window.js | 1404 | stopClock | Stop the tick: the window closed, or nothing on screen is running. |
+| src/client/task-window.js | 1442 | donePulseAmount | How far into the beat `progress` (0..1) is, as a 0..1 swell. |
+| src/client/task-window.js | 1456 | paintDonePulse | Paint the beat on every "just finished" chip on screen. |
+| src/client/task-window.js | 1472 | tickDonePulse | One frame of the beat; schedules the next, or puts the chips back. |
+| src/client/task-window.js | 1496 | startDonePulse | Start the beat, unless there is nothing to point at or the OS asked for |
+| src/client/task-window.js | 1504 | stopDonePulse | Cancel the beat and put every chip it touched back. |
+| src/client/task-window.js | 1519 | relativeTime | Coarse "how long ago" for a row. Deliberately four buckets, so a list |
+| src/client/task-window.js | 1530 | paletteHint | Footer hint, rebuilt from the live bindings and the current depth. |
+| src/client/task-window.js | 1605 | paletteHeadline | The one line above the list: what is on the reader's plate right now. |
+| src/client/task-window.js | 1632 | firstOwedIndex | Where the selection opens: the first thing waiting on the reader, else |
+| src/client/task-window.js | 1678 | paletteBlocks | Split the pool into the attention blocks and the browsing blocks. |
+| src/client/task-window.js | 1755 | waitedSince | How long a conversation has been waiting on the reader, as a stamp. |
+| src/client/task-window.js | 1774 | revealMore | Reveal one more batch of older conversations. |
+| src/client/task-window.js | 1803 | workspaceVisibleRows | The rows one workspace shows: today's shown conversations plus the one on |
+| src/client/task-window.js | 1821 | idSet | Build an id lookup set. |
+| src/client/task-window.js | 1837 | rowInView | Whether one conversation belongs in the current view: restore shows the |
+| src/client/task-window.js | 1849 | workspaceAttentionInfo | What a workspace heading says about the work inside it: waiting first, |
+| src/client/task-window.js | 1868 | workspaceGroupOfRow | The movable workspace group a conversation belongs to, or null. |
+| src/client/task-window.js | 1880 | readHiddenWorkspaces | Read the persisted workspace visibility filter. |
+| src/client/task-window.js | 1912 | persistHiddenWorkspaces | Persist the workspace visibility filter. |
+| src/client/task-window.js | 1921 | workspaceHidden | Whether one workspace group is hidden by the reader's filter. |
+| src/client/task-window.js | 1949 | hiddenWorkspaceSnapshot | The snapshot a workspace hide remembers: every session it holds now, mapped |
+| src/client/task-window.js | 1961 | hereIdNow | The id of the conversation currently on screen, or ''. |
+| src/client/task-window.js | 1974 | rowSearchable | Whether search can reach one conversation: hidden rows and older history |
+| src/client/task-window.js | 1987 | rowVisibleLegacy | Whether one row enters the recency fallback's pool: hidden rows leave, and |
+| src/client/task-window.js | 1994 | hideSessionRow | Hide one conversation from the list until it has new content. |
+| src/client/task-window.js | 2004 | touchSessionActivity | Record local activity on one conversation so it counts as today's content. |
+| src/client/task-window.js | 2016 | refreshVisibilityPools | Rebuild the pool, the search pool and the workspace groups from the feed |
+| src/client/task-window.js | 2047 | paletteQuery | The lower-cased search needle, or '' when the search box is empty. |
+| src/client/task-window.js | 2052 | titleMatches | Whether a conversation's title matches the search needle. |
+| src/client/task-window.js | 2057 | focusPaletteSearch | Move the caret into the search box. |
+| src/client/task-window.js | 2064 | clearPaletteQuery | Clear the search text and restore the full list. |
+| src/client/task-window.js | 2075 | refreshViewHoldingSelection | Rebuild the rows after a view-only change (search or filter), keeping the |
+| src/client/task-window.js | 2095 | toggleWorkspaceFilter | Toggle one workspace between shown and hidden, and re-filter. |
+| src/client/task-window.js | 2106 | configurableWorkspaces | The workspaces the configuration window lists, in their host order. |
+| src/client/task-window.js | 2117 | configQuery | The lower-cased configuration search needle, or '' when empty. |
+| src/client/task-window.js | 2122 | configMatchedWorkspaces | The configuration rows matching the current search, in host order. |
+| src/client/task-window.js | 2137 | setConfigVisibility | Check or uncheck every workspace row the configuration window currently |
+| src/client/task-window.js | 2160 | buildConfigMove | One bordered square button of the configuration window. |
+| src/client/task-window.js | 2181 | renderConfig | Redraw the configuration window's workspace list. |
+| src/client/task-window.js | 2243 | setConfigStatus | Put a transient sentence in the configuration window's status line. |
+| src/client/task-window.js | 2248 | clearConfigDropMark | Clear the insertion marker drawn while a configuration row is dragged. |
+| src/client/task-window.js | 2258 | markConfigDrop | Mark one configuration row as the place the dragged row will land. |
+| src/client/task-window.js | 2281 | wireConfigDrag | Wire pointer drag reordering onto one configuration row. |
+| src/client/task-window.js | 2333 | dropConfigWorkspace | Move a workspace to the position a drop picked, using one host call. |
+| src/client/task-window.js | 2350 | openPaletteConfig | Open the separate configuration window over the task window. |
+| src/client/task-window.js | 2505 | closePaletteConfig | Close the configuration window, leaving the task window open. |
+| src/client/task-window.js | 2514 | closedRequirements | The needs popup's closed shape. |
+| src/client/task-window.js | 2538 | requirementEditorRows | How many lines a needs field needs for what it holds. |
+| src/client/task-window.js | 2558 | requirementEditorMeasured | Measure what a needs field's contents actually need vertically, or 0 when |
+| src/client/task-window.js | 2578 | fitRequirementEditor | Size one needs field to its contents vertically, keeping its width. |
+| src/client/task-window.js | 2596 | buildRequirementsPane | Build the needs pane of the implement window: the add field, the list and |
+| src/client/task-window.js | 2719 | groupRequirements | Split the stored points into the two groups the popup shows: open points |
+| src/client/task-window.js | 2730 | pendingRequirementCount | How many open points one workspace still has. |
+| src/client/task-window.js | 2735 | renderRequirements | Paint the needs list, footer notice and start button from state. |
+| src/client/task-window.js | 2840 | shortRequirementText | Trim a point's words to a short one-line form for the footer. |
+| src/client/task-window.js | 2850 | buildRequirementSection | One group heading in the needs list. |
+| src/client/task-window.js | 2866 | buildRequirementRow | One point's row in the needs popup. |
+| src/client/task-window.js | 2997 | wireRequirementDrag | Wire the drag that carries one open point onto a workspace row in the rail. |
+| src/client/task-window.js | 3018 | clearImplementDropMark | Clear the highlight drawn on the workspace row a drag hovers over. |
+| src/client/task-window.js | 3028 | markImplementDrop | Highlight one workspace row as the place the dragged point will land. |
+| src/client/task-window.js | 3045 | dropRequirementOnWorkspace | Move a dragged point into the workspace row it was dropped on. |
+| src/client/task-window.js | 3067 | deleteRequirementRow | Drop one point and keep what it takes to put it back. |
+| src/client/task-window.js | 3087 | undoRequirementRemoval | Put the last removed point back where it stood. |
+| src/client/task-window.js | 3105 | moveRequirementActive | Move the popup's keyboard cursor through the displayed list. |
+| src/client/task-window.js | 3121 | activeRequirement | The point the popup's keyboard cursor stands on, if any. |
+| src/client/task-window.js | 3133 | requirementsKeyDown | Answer the popup's own navigation keys. |
+| src/client/task-window.js | 3194 | buildRequirementEditorRow | One point's row while it is being edited: the growing field and the two |
+| src/client/task-window.js | 3285 | beginRequirementEdit | Open the inline editor for one point. |
+| src/client/task-window.js | 3302 | cancelRequirementEdit | Leave the inline editor without touching the stored point. |
+| src/client/task-window.js | 3318 | commitRequirementEdit | Write the inline editor's words back to the stored point. |
+| src/client/task-window.js | 3364 | toggleRequirementSelection | Tick or untick one point for the next new conversation. |
+| src/client/task-window.js | 3379 | toggleRequirementSelectAll | Tick every open point of the current workspace, or clear them all when |
+| src/client/task-window.js | 3402 | submitRequirementInput | Take the input's text as one new point. |
+| src/client/task-window.js | 3427 | pickedRequirementItems | The open points ticked in the needs popup, in list order. |
+| src/client/task-window.js | 3442 | startRequirementsSession | Open a new conversation in the workspace with the ticked points as its |
+| src/client/task-window.js | 3519 | beginContinueRequirements | Ask where the ticked points should continue: a real workspace's existing |
+| src/client/task-window.js | 3551 | requirementWorkspaces | The workspaces a need can be filed under: the inbox first, then workspaces in sidebar order. |
+| src/client/task-window.js | 3566 | closedImplementPick | The implement window's closed shape. |
+| src/client/task-window.js | 3574 | implementTargetWorkspaces | Real workspaces a conversation can be started in, in sidebar order. |
+| src/client/task-window.js | 3585 | implementIsOpen | Whether the implement window is up. |
+| src/client/task-window.js | 3595 | openImplementWindow | Open the implement window: the workspace rail on the left (the inbox |
+| src/client/task-window.js | 3710 | closeImplementWindow | Close the implement window and its needs pane. |
+| src/client/task-window.js | 3728 | buildImplementWorkspaceRow | One workspace row of the implement window's rail. |
+| src/client/task-window.js | 3784 | renderImplementWindow | Paint the whole implement window: the rail and, beside it, the needs. |
+| src/client/task-window.js | 3798 | implementTargetSessions | One workspace's conversations that a need can continue in, in the sidebar's |
+| src/client/task-window.js | 3845 | buildImplementSessionRow | One conversation row of the rail while choosing where needs continue. |
+| src/client/task-window.js | 3870 | renderImplementRail | Paint the rail: workspaces, or conversations while choosing a target. |
+| src/client/task-window.js | 3900 | selectImplementWorkspace | Show one workspace's needs in the right pane, without leaving the window. |
+| src/client/task-window.js | 3922 | moveImplementRail | Step the rail's highlight through the workspaces, stopping at both ends. |
+| src/client/task-window.js | 3942 | enterImplementPick | Move the focus into the needs list of the workspace the rail points at. |
+| src/client/task-window.js | 3954 | leaveImplementPick | Move the focus back to the workspace rail (left). |
+| src/client/task-window.js | 3972 | focusImplementInput | Focus the add field, so typing writes into it. |
+| src/client/task-window.js | 3983 | leaveImplementInput | Leave the add field for the workspace rail (Space on an empty field). |
+| src/client/task-window.js | 3999 | chooseImplementWorkspace | Act on a workspace row: switch the needs pane to it, or (choosing a target |
+| src/client/task-window.js | 4016 | enterImplementSessionTarget | Turn the rail into one workspace's conversations so the reader can pick |
+| src/client/task-window.js | 4047 | chooseImplementSession | Continue the pending needs in one existing conversation: the ticked points |
+| src/client/task-window.js | 4073 | moveImplementTarget | Step the target highlight through the real workspaces, stopping at both ends. |
+| src/client/task-window.js | 4087 | handleImplementTargetKey | Answer keys while the window waits for the inbox needs' target workspace. |
+| src/client/task-window.js | 4111 | cancelImplementTarget | Leave the target choice, back on the inbox needs as they were. |
+| src/client/task-window.js | 4147 | startImplementFromInbox | Start a conversation for inbox needs in the workspace the reader picked. |
+| src/client/task-window.js | 4212 | implementKeyDown | Answer the implement window's keys: the target choice's while it waits for |
+| src/client/task-window.js | 4250 | closedTags | The tags popup's closed shape. |
+| src/client/task-window.js | 4255 | nextTagColor | A colour not worn by any current tag, else the next one in the palette. |
+| src/client/task-window.js | 4272 | openTagsWindow | Open the tags popup for one conversation or workspace, over the task window. |
+| src/client/task-window.js | 4365 | closeTagsWindow | Close the tags popup, leaving the task window open. |
+| src/client/task-window.js | 4374 | renderTags | Paint the tags popup from state. |
+| src/client/task-window.js | 4397 | paintTagOption | Paint one picker chip to match whether its tag sits on the conversation. |
+| src/client/task-window.js | 4408 | renderTagPicker | The picker: every tag as a chip that toggles on the conversation. |
+| src/client/task-window.js | 4459 | buildColorSwatches | A row of colour dots; the picked one wears a light ring. |
+| src/client/task-window.js | 4484 | buildTagCreate | The new-tag form: a name field, Add, and the colour picker. |
+| src/client/task-window.js | 4539 | submitTagDraft | Take the new-tag form's name and colour as one new tag. |
+| src/client/task-window.js | 4560 | renderTagManage | The manage view: rename, recolour or delete every tag. |
+| src/client/task-window.js | 4580 | buildTagManageRow | One tag's row in the manage view. |
+| src/client/task-window.js | 4606 | commit | var settled = false |
+| src/client/task-window.js | 4683 | createSessionInPalette | Start a new conversation in the selected row's workspace (or the first |
+| src/client/task-window.js | 4743 | forkSessionRow | Fork one conversation through the host, and leave the branch in the list. |
+| src/client/task-window.js | 4799 | moveWorkspaceByKey | Move one workspace one place up or down through the host's own order. |
+| src/client/task-window.js | 4828 | requestWorkspaceMove | Ask the host to place one workspace before another, keeping the window and |
+| src/client/task-window.js | 4846 | workspaceErrorReason | A short reason from whatever the host rejected a workspace change with. |
+| src/client/task-window.js | 4857 | requestWorkspaceAdd | Ask the host's directory picker for a folder and add it as a workspace. |
+| src/client/task-window.js | 4894 | requestWorkspaceDelete | Delete one workspace through the host, once the reader confirmed it. |
+| src/client/task-window.js | 4929 | paletteSections | The blocks to draw, in order, each with its header. |
+| src/client/task-window.js | 4960 | keep | if (needle) { |
+| src/client/task-window.js | 5031 | rebuildRows | Rebuild `rows` and `sections` from the two blocks. |
+| src/client/task-window.js | 5061 | rowColumns | The row grid: the state chip, the name, and the metadata — tag, stage, |
+| src/client/task-window.js | 5071 | nameColumnMax | The widest the conversation title track may grow before it ellipsises, |
+| src/client/task-window.js | 5081 | columnOf | The grid column one cell belongs to, on this repaint. |
+| src/client/task-window.js | 5091 | widestCell | The widest content width among one column's cells. |
+| src/client/task-window.js | 5117 | fitColumns | Give every row the same tracks, sized to what is actually on screen. |
+| src/client/task-window.js | 5145 | turnsColumnFloor | The narrowest the turn-count column may be. |
+| src/client/task-window.js | 5166 | scheduleFit | Measure the columns again, on the next frame. |
+| src/client/task-window.js | 5180 | cancelScheduledFit | Drop a column re-fit that was waiting for the next frame. |
+| src/client/task-window.js | 5196 | buildRow | One list row. Clicking it switches, so the window is not keyboard-only. |
+| src/client/task-window.js | 5401 | paintRowSelection | Put one row into the selected or resting look. |
+| src/client/task-window.js | 5444 | buildRowAction | One small icon button in the row's action cell. The press is stopped so it |
+| src/client/task-window.js | 5487 | buildRenameInput | The name box that replaces a row's title while it is being renamed. |
+| src/client/task-window.js | 5523 | focusRename | Put the caret in the name box, with the whole name selected the first time |
+| src/client/task-window.js | 5547 | beginRename | Start renaming the selected conversation. |
+| src/client/task-window.js | 5556 | cancelRename | Drop the edit and repaint the row as it was. |
+| src/client/task-window.js | 5570 | commitRename | Hand the typed name to the host. |
+| src/client/task-window.js | 5606 | archiveSelected | Archive the selected row, with the footer saying what happened. |
+| src/client/task-window.js | 5617 | archiveRow | Archive one conversation through the host, by id. |
+| src/client/task-window.js | 5639 | togglePinSelected | Toggle the host pin on the selected row. |
+| src/client/task-window.js | 5659 | setPaletteNotice | Say something in the footer. The next repaint restores the hint, so a |
+| src/client/task-window.js | 5674 | resetPaintScratch | Put this repaint's measurements away, ready for the next one. |
+| src/client/task-window.js | 5706 | rowTagSignature | One row's tags, flattened for the paint signature. |
+| src/client/task-window.js | 5713 | paletteSignature | } |
+| src/client/task-window.js | 5750 | paintRestoreButton | Paint the header's restore / back-to-today toggle from the visibility store. |
+| src/client/task-window.js | 5768 | renderPalette | Repaint the list from `PALETTE.sections`; cheap enough at this size. |
+| src/client/task-window.js | 5839 | moreReachable | Whether the "More" seat has anything left to give. |
+| src/client/task-window.js | 5857 | buildSectionHeader | One block heading. It is not selectable and not a row: it names the block |
+| src/client/task-window.js | 5992 | buildFolderIcon | The host sidebar's own closed-folder icon: the same 16px artwork, 1px |
+| src/client/task-window.js | 6030 | buildWorkspaceTagButton | The workspace heading's tag control: the workspace's chips when it has |
+| src/client/task-window.js | 6080 | scrollSelectionIntoView | Keep the cursor visible when the list is longer than the panel. |
+| src/client/task-window.js | 6094 | moreHeadingNode | The "More" heading element currently on screen, or null. |
+| src/client/task-window.js | 6120 | refreshPalette | Re-read both feeds, holding the selection on the same conversation and |
+| src/client/task-window.js | 6180 | selectedRow | The conversation under the cursor, or null when the cursor is standing on |
+| src/client/task-window.js | 6196 | moreSeatAt | Where the "More" seat stands in the row order, as a row index. |
+| src/client/task-window.js | 6220 | moveSelection | Move the selection, wrapping at both ends. |
+| src/client/task-window.js | 6263 | paintSelection | Move the highlight to wherever the cursor now stands, in place. |
+| src/client/task-window.js | 6308 | activateSelection | Act on whatever the selection is standing on. |
+| src/client/task-window.js | 6320 | openPalette | Mount the window and read the feed. Rolling state is torn down first: |
+| src/client/task-window.js | 6561 | closePalette | Unmount the window and drop every feed subscription. |
+| src/client/task-window.js | 6635 | paletteKeyDown | Route one keystroke to the open window. |
 | src/client/time.js | 9 | dayOf | The local day a moment belongs to, as `YYYY-MM-DD`. |
 | src/client/time.js | 18 | daysBetween | How many local days lie between two `YYYY-MM-DD` days. |
 | src/client/time.js | 35 | startOfToday | Midnight today, in the reader's own zone. |
@@ -861,14 +861,16 @@
 | src/client/turns.js | 388 | peekSaid | Read one conversation's last prompt, and let go of it again. |
 | src/client/turns.js | 408 | peekTurns | Read one session's `sessionStats.turns`, without opening the session. |
 | src/client/turns.js | 422 | cancelPeeks | Drop every queued and in-flight peek; the window closed or unloaded. |
-| src/client/visibility.js | 19 | dayKey | Local calendar day of a timestamp, as `YYYY-MM-DD`. |
-| src/client/visibility.js | 27 | emptyVisibility | The empty store shape. |
-| src/client/visibility.js | 35 | readVisibility | Read the persisted store; an unreadable store reads as empty. |
-| src/client/visibility.js | 53 | writeVisibility | Persist the store; a storage failure is not fatal. |
-| src/client/visibility.js | 67 | contentAtOf | The time a conversation last had content: host activity or a local touch. |
-| src/client/visibility.js | 79 | visibilityHidden | Whether the reader hid this conversation and it has not moved since. |
-| src/client/visibility.js | 90 | visibilityShown | Whether the conversation is in today's shown list. |
-| src/client/visibility.js | 100 | prevIds | The ids the last day with content showed. |
-| src/client/visibility.js | 115 | syncVisibility | Bring the store in step with the current day and feed. |
-| src/client/visibility.js | 172 | hideInVisibility | Hide one conversation from today's list and from the restore snapshot. |
-| src/client/visibility.js | 193 | touchVisibilityActivity | Record a local action on one conversation, so it counts as active today |
+| src/client/visibility.js | 21 | dayKey | Local calendar day of a timestamp, as `YYYY-MM-DD`. |
+| src/client/visibility.js | 29 | emptyVisibility | The empty store shape. |
+| src/client/visibility.js | 37 | readVisibility | Read the persisted store; an unreadable store reads as empty. |
+| src/client/visibility.js | 55 | writeVisibility | Persist the store; a storage failure is not fatal. |
+| src/client/visibility.js | 69 | contentAtOf | The time a conversation last had content: host activity or a local touch. |
+| src/client/visibility.js | 81 | visibilityHidden | Whether the reader hid this conversation and it has not moved since. |
+| src/client/visibility.js | 92 | visibilityShown | Whether the conversation is in today's shown list. |
+| src/client/visibility.js | 102 | prevIds | The ids the last day with content showed. |
+| src/client/visibility.js | 112 | visibilityView | The list the window last showed: `today`, or the last content day |
+| src/client/visibility.js | 122 | setVisibilityView | Remember which list the window shows, so reopening it lands there. |
+| src/client/visibility.js | 140 | syncVisibility | Bring the store in step with the current day and feed. |
+| src/client/visibility.js | 197 | hideInVisibility | Hide one conversation from today's list and from the restore snapshot. |
+| src/client/visibility.js | 218 | touchVisibilityActivity | Record a local action on one conversation, so it counts as active today |

@@ -1539,9 +1539,11 @@ check('a hidden workspace shows again when a new session arrives, and can be hid
   const w1 = { workspaceId: 'w1', title: 'dsh-vim', path: '/work/dsh-vim', sessionIds: ['a'] }
   const w2 = { workspaceId: 'w2', title: 'api-service', path: '/work/api', sessionIds: ['b'] }
   registry.publish([], [w1, w2])
+  const bAt = ago(2)
+  const cAt = ago(0.5)
   seed([
     { id: 'a', displayTitle: 'a', updatedAt: ago(1) },
-    { id: 'b', displayTitle: 'b', updatedAt: ago(2) },
+    { id: 'b', displayTitle: 'b', updatedAt: bAt },
   ])
   tap('f')
   tap('c')
@@ -1550,14 +1552,14 @@ check('a hidden workspace shows again when a new session arrives, and can be hid
   assert.deepEqual(renderedRowIds(), ['a'], 'hiding the workspace hides the sessions it held')
   assert.deepEqual(
     JSON.parse(stored.get('dsh-vim/filter/v1')),
-    { 'w:w2': ['b'] },
-    'the hide remembers the sessions it covered'
+    { 'w:w2': { b: bAt } },
+    'the hide remembers each session it covered and its content time'
   )
   registry.publish([], [w1, { ...w2, sessionIds: ['b', 'c'] }])
   seed([
     { id: 'a', displayTitle: 'a', updatedAt: ago(1) },
     { id: 'b', displayTitle: 'b', updatedAt: ago(2) },
-    { id: 'c', displayTitle: 'c', updatedAt: ago(0.5) },
+    { id: 'c', displayTitle: 'c', updatedAt: cAt },
   ])
   assert.deepEqual(renderedRowIds(), ['a', 'b', 'c'], 'a new session brings its hidden workspace back')
   assert.equal(
@@ -1569,11 +1571,75 @@ check('a hidden workspace shows again when a new session arrives, and can be hid
   assert.deepEqual(renderedRowIds(), ['a'], 'hiding it again hides the new session too')
   assert.deepEqual(
     JSON.parse(stored.get('dsh-vim/filter/v1')),
-    { 'w:w2': ['b', 'c'] },
+    { 'w:w2': { b: bAt, c: cAt } },
     'with a fresh snapshot'
   )
   tap('Escape')
   tap('Escape')
+})
+
+check('a hidden workspace comes back when one of its conversations is updated later today', () => {
+  const was = Date.now()
+  const noon = new Date(was)
+  noon.setHours(12, 0, 0, 0)
+  setNow(noon.getTime())
+  try {
+    const w1 = { workspaceId: 'w1', title: 'dsh-vim', path: '/work/dsh-vim', sessionIds: ['a'] }
+    const w2 = { workspaceId: 'w2', title: 'api-service', path: '/work/api', sessionIds: ['b'] }
+    registry.publish([], [w1, w2])
+    const bAt = ago(2)
+    seed([
+      { id: 'a', displayTitle: 'a', updatedAt: ago(1) },
+      { id: 'b', displayTitle: 'b', updatedAt: bAt },
+    ])
+    tap('f')
+    tap('c')
+    const row = () => findRoles(taskWindowHost(), 'config-row').find((node) => node.getAttribute('data-workspace-id') === 'w2')
+    fireOn(findRoles(row(), 'config-toggle')[0], 'mousedown', { preventDefault() {}, stopPropagation() {} })
+    assert.deepEqual(renderedRowIds(), ['a'], 'hiding the workspace covers its current conversation')
+    assert.deepEqual(
+      JSON.parse(stored.get('dsh-vim/filter/v1')),
+      { 'w:w2': { b: bAt } },
+      'the hide remembers the content time of the conversation it covered'
+    )
+    const later = noon.getTime() + 60 * 60 * 1000
+    setNow(later)
+    seed([
+      { id: 'a', displayTitle: 'a', updatedAt: ago(2) },
+      { id: 'b', displayTitle: 'b', updatedAt: later },
+    ])
+    assert.deepEqual(renderedRowIds(), ['a', 'b'], 'new activity today brings the hidden workspace back')
+    assert.equal(findRoles(row(), 'config-toggle')[0].getAttribute('aria-pressed'), 'true', 'and the dialog shows it as shown')
+    assert.deepEqual(JSON.parse(stored.get('dsh-vim/filter/v1')), {}, 'the stale hide is cleared')
+    tap('Escape')
+    tap('Escape')
+  } finally {
+    setNow(was)
+  }
+})
+
+check('a hidden workspace stored in the old id-only snapshot yields to content today', () => {
+  const was = Date.now()
+  const noon = new Date(was)
+  noon.setHours(12, 0, 0, 0)
+  setNow(noon.getTime())
+  try {
+    registry.publish([], [
+      { workspaceId: 'w1', title: 'dsh-vim', path: '/work/dsh-vim', sessionIds: ['a'] },
+      { workspaceId: 'w2', title: 'api-service', path: '/work/api', sessionIds: ['b'] },
+    ])
+    seed([
+      { id: 'a', displayTitle: 'a', updatedAt: ago(1) },
+      { id: 'b', displayTitle: 'b', updatedAt: ago(1) },
+    ])
+    fakeStorage.setItem('dsh-vim/filter/v1', JSON.stringify({ 'w:w2': ['b'] }))
+    tap('f')
+    assert.deepEqual(renderedRowIds(), ['a', 'b'], 'a hidden workspace with content today shows again')
+    assert.deepEqual(JSON.parse(stored.get('dsh-vim/filter/v1')), {}, 'and the stale hide is cleared')
+    tap('Escape')
+  } finally {
+    setNow(was)
+  }
 })
 
 check('the configuration dialog searches workspaces, and Clear/Select all scope to the search', () => {
@@ -3012,6 +3078,42 @@ check('a new day starts from today and the restore button brings back the last c
     fireOn(toggle(), 'mousedown', { preventDefault() {}, stopPropagation() {} })
     assert.deepEqual(renderedRowIds(), [], 'the toggle goes back to today')
     assert.equal(fakeWindow.__dshVim.palette().view, 'today', 'and the view follows')
+    tap('Escape')
+  } finally {
+    setNow(was)
+  }
+})
+
+check('the restore view is remembered after the window closes and reopens', () => {
+  const was = Date.now()
+  const day1 = new Date(was)
+  day1.setHours(12, 0, 0, 0)
+  setNow(day1.getTime())
+  try {
+    registry.publish([], [
+      { workspaceId: 'w1', title: 'dsh-vim', path: '/work/dsh-vim', sessionIds: ['old'] },
+    ])
+    seed([{ id: 'old', displayTitle: 'yesterday work', updatedAt: day1.getTime() - 1000 }])
+    tap('f')
+    assert.deepEqual(renderedRowIds(), ['old'], 'the content day shows its active conversation')
+    tap('Escape')
+    const day2 = new Date(day1)
+    day2.setDate(day2.getDate() + 1)
+    setNow(day2.getTime())
+    tap('f')
+    const toggle = () => findRoles(taskWindowHost(), 'f-restore')[0]
+    fireOn(toggle(), 'mousedown', { preventDefault() {}, stopPropagation() {} })
+    assert.equal(fakeWindow.__dshVim.palette().view, 'restore', 'the toggle enters the restore view')
+    tap('Escape')
+    tap('f')
+    assert.equal(fakeWindow.__dshVim.palette().view, 'restore', 'reopening keeps the restore view')
+    assert.deepEqual(renderedRowIds(), ['old'], 'and shows the last content day again')
+    fireOn(toggle(), 'mousedown', { preventDefault() {}, stopPropagation() {} })
+    assert.equal(fakeWindow.__dshVim.palette().view, 'today', 'the toggle goes back to today')
+    tap('Escape')
+    tap('f')
+    assert.equal(fakeWindow.__dshVim.palette().view, 'today', 'reopening keeps the today view too')
+    assert.deepEqual(renderedRowIds(), [], 'and starts the new day without active rows')
     tap('Escape')
   } finally {
     setNow(was)

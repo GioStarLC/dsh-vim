@@ -7,7 +7,9 @@
  * stamp, whichever is later; hiding records that time and the row comes back
  * only once the content time moves past it. Crossing midnight snapshots the
  * previous day's shown rows as `prev`, which the window's restore button
- * reads. Nothing here draws.
+ * reads; the reader's last choice of view (`today` or `restore`) is kept
+ * beside it so closing and reopening the window lands on the same list.
+ * Nothing here draws.
  */
 import { VISIBILITY_KEY } from './constants.js'
 
@@ -25,7 +27,7 @@ function dayKey(ts) {
 
 /** The empty store shape. */
 function emptyVisibility() {
-  return { v: 1, day: '', items: Object.create(null), activity: Object.create(null), prev: null }
+  return { v: 1, day: '', view: 'today', items: Object.create(null), activity: Object.create(null), prev: null }
 }
 
 /**
@@ -99,6 +101,29 @@ function visibilityShown(st, id) {
  */
 function prevIds(st) {
   return st && st.prev && Array.isArray(st.prev.ids) ? st.prev.ids : []
+}
+
+/**
+ * The list the window last showed: `today`, or the last content day
+ * (`restore`). Anything else reads as `today`.
+ * @param {object} st - the store.
+ * @returns {string} the persisted view.
+ */
+function visibilityView(st) {
+  return st && st.view === 'restore' ? 'restore' : 'today'
+}
+
+/**
+ * Remember which list the window shows, so reopening it lands there.
+ * @param {object} st - the store.
+ * @param {string} view - `today` or `restore`.
+ * @returns {object} the store.
+ */
+function setVisibilityView(st, view) {
+  if (!st) return st
+  st.view = view === 'restore' ? 'restore' : 'today'
+  writeVisibility(st)
+  return st
 }
 
 /**
@@ -197,4 +222,4 @@ function touchVisibilityActivity(st, id, now) {
   return st
 }
 
-export { readVisibility, visibilityHidden, visibilityShown, prevIds, syncVisibility, hideInVisibility, touchVisibilityActivity }
+export { readVisibility, contentAtOf, visibilityHidden, visibilityShown, prevIds, visibilityView, setVisibilityView, syncVisibility, hideInVisibility, touchVisibilityActivity }

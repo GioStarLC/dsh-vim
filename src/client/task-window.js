@@ -21,7 +21,7 @@ import { createTag, removeTag, sessionTags, tagsOf, toggleSessionTag, toggleWork
 import { requestTurns as requestTurnCounts, drainPeeks as drainTurnPeeks, cancelPeeks as cancelTurnCounts, turnsOf } from './turns.js'
 import { applyNewSessionDefault } from './models.js'
 import { addRequirement, completeRequirements, moveRequirement, removeRequirement, reopenRequirement, requirementCount, requirementsOf, restoreRequirement, updateRequirement } from './requirements.js'
-import { hideInVisibility, prevIds, readVisibility, syncVisibility, touchVisibilityActivity, visibilityHidden, visibilityShown } from './visibility.js'
+import { contentAtOf, hideInVisibility, prevIds, readVisibility, setVisibilityView, syncVisibility, touchVisibilityActivity, visibilityHidden, visibilityShown, visibilityView } from './visibility.js'
 import { OVERLAY, UI_INK } from './theme.js'
 
 /**
@@ -238,9 +238,10 @@ var PALETTE = {
   /** The active search text, lower-cased at match time; filtering both workspaces and titles. */
   query: '',
   /**
-   * Workspace accounts the reader has hidden, valued by the session ids that
-   * were present when it was hidden. An account whose workspace gains a
-   * session id outside that snapshot shows again on its own.
+   * Workspace accounts the reader has hidden, each valued by the content time
+   * of every session it held when it was hidden. An account whose workspace
+   * gains a session outside that snapshot, or whose session has content newer
+   * than its snapshot today, shows again on its own.
    */
   hiddenWorkspaces: Object.create(null),
   /** The visibility store for the open window: today's list, hide records, last content day. */
@@ -1883,12 +1884,22 @@ function readHiddenWorkspaces() {
     var parsed = raw ? JSON.parse(raw) : null
     if (parsed && typeof parsed === 'object') {
       for (var key in parsed) {
-        if (!Object.prototype.hasOwnProperty.call(parsed, key) || !Array.isArray(parsed[key])) continue
-        var ids = []
-        for (var i = 0; i < parsed[key].length; i++) {
-          if (typeof parsed[key][i] === 'string' && parsed[key][i]) ids.push(parsed[key][i])
+        if (!Object.prototype.hasOwnProperty.call(parsed, key)) continue
+        var value = parsed[key]
+        var held = Object.create(null)
+        if (Array.isArray(value)) {
+          for (var i = 0; i < value.length; i++) {
+            if (typeof value[i] === 'string' && value[i]) held[value[i]] = 0
+          }
+        } else if (value && typeof value === 'object') {
+          for (var id in value) {
+            if (!Object.prototype.hasOwnProperty.call(value, id) || !id) continue
+            held[id] = Number(value[id]) || 0
+          }
+        } else {
+          continue
         }
-        map[key] = ids
+        map[key] = held
       }
     }
   } catch (error) {
@@ -1911,11 +1922,16 @@ function workspaceHidden(group) {
   if (!group || !group.account) return false
   var held = PALETTE.hiddenWorkspaces[group.account]
   if (!held) return false
-  var known = Object.create(null)
-  for (var i = 0; i < held.length; i++) known[held[i]] = true
+  var st = PALETTE.visibility || readVisibility()
+  var items = st && st.items ? st.items : null
   var rows = Array.isArray(group.rows) ? group.rows : []
   for (var r = 0; r < rows.length; r++) {
-    if (rows[r] && rows[r].id && !known[rows[r].id]) {
+    var row = rows[r]
+    if (!row || !row.id) continue
+    var known = Object.prototype.hasOwnProperty.call(held, row.id)
+    var item = items ? items[row.id] : null
+    var fresh = item && Number(item.contentAt) > (Number(held[row.id]) || 0)
+    if (!known || fresh) {
       delete PALETTE.hiddenWorkspaces[group.account]
       persistHiddenWorkspaces()
       return false
@@ -1925,18 +1941,20 @@ function workspaceHidden(group) {
 }
 
 /**
- * The session ids a workspace holds now, as the snapshot a hide remembers.
+ * The snapshot a workspace hide remembers: every session it holds now, mapped
+ * to its content time at the moment of hiding.
  * @param {object} group - one workspace group.
- * @returns {Array<string>} its session ids.
+ * @returns {object} session id -> content time.
  */
-function workspaceSessionIds(group) {
-  var ids = []
+function hiddenWorkspaceSnapshot(group) {
+  var held = Object.create(null)
   var rows = group && Array.isArray(group.rows) ? group.rows : []
+  var st = PALETTE.visibility || readVisibility()
   for (var i = 0; i < rows.length; i++) {
-    if (!rows[i] || !rows[i].id || ids.indexOf(rows[i].id) >= 0) continue
-    ids.push(rows[i].id)
+    if (!rows[i] || !rows[i].id) continue
+    held[rows[i].id] = contentAtOf(rows[i], st)
   }
-  return ids
+  return held
 }
 
 /** The id of the conversation currently on screen, or ''. */
@@ -2077,7 +2095,7 @@ function refreshViewHoldingSelection() {
 function toggleWorkspaceFilter(group) {
   if (!group || !group.account) return false
   if (PALETTE.hiddenWorkspaces[group.account]) delete PALETTE.hiddenWorkspaces[group.account]
-  else PALETTE.hiddenWorkspaces[group.account] = workspaceSessionIds(group)
+  else PALETTE.hiddenWorkspaces[group.account] = hiddenWorkspaceSnapshot(group)
   persistHiddenWorkspaces()
   refreshViewHoldingSelection()
   renderConfig()
@@ -2127,7 +2145,7 @@ function setConfigVisibility(show) {
       delete PALETTE.hiddenWorkspaces[account]
       changed = true
     } else if (!show && !hidden) {
-      PALETTE.hiddenWorkspaces[account] = workspaceSessionIds(targets[i])
+      PALETTE.hiddenWorkspaces[account] = hiddenWorkspaceSnapshot(targets[i])
       changed = true
     }
   }
@@ -6313,7 +6331,8 @@ function openPalette() {
   // The window is modal, so whatever else was being typed into is no longer
   // the user's target: a switch out of it must not hand the box its focus.
   clearFocusRequest()
-  PALETTE.view = 'today'
+  var saved = readVisibility()
+  PALETTE.view = visibilityView(saved) === 'restore' && prevIds(saved).length ? 'restore' : 'today'
   PALETTE.visibility = null
   PALETTE.hiddenWorkspaces = readHiddenWorkspaces()
   PALETTE.query = ''
@@ -6425,13 +6444,14 @@ function openPalette() {
     ev.preventDefault()
     ev.stopPropagation()
     if (!PALETTE.open) return
+    var st = PALETTE.visibility || readVisibility()
     if (PALETTE.view === 'restore') {
       PALETTE.view = 'today'
     } else {
-      var st = PALETTE.visibility || readVisibility()
       if (!prevIds(st).length) return
       PALETTE.view = 'restore'
     }
+    setVisibilityView(st, PALETTE.view)
     refreshPalette()
   })
   var addWorkspaceButton = document.createElement('span')
